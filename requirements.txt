@@ -1,0 +1,44 @@
+# Core
+PyQt5
+numpy
+sounddevice
+soundfile
+silero-vad>=5.1.2
+
+# Speech-to-Text (STT)
+faster-whisper>=1.0.0
+openai-whisper
+openai>=1.0.0
+groq
+qwen-asr
+
+# Translation
+argostranslate
+translators
+
+# Text-to-Speech (TTS)
+gTTS
+pydub
+
+# Noise Reduction
+noisereduce
+scipy
+
+# Hugging Face Models Support
+transformers
+accelerate
+
+# VieNeu-TTS Engine dependencies
+sea-g2p>=0.6.12
+neucodec>=0.0.4
+librosa>=0.11.0
+onnxruntime>=1.23.2
+httpx>=0.24.0
+# Flash Attention 2 (tuy chon, tang toc ~30-40%):
+#   pip install wheel
+#   pip install flash-attn --no-build-isolation
+# flash-attn
+
+# Google AI Studio Live TTS (tuy chon)
+# pip install google-genai
+google-genai>=1.0.0
