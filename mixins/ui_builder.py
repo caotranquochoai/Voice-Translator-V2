@@ -196,6 +196,7 @@ class UiBuilderMixin:
         self.tts_speed_spinbox.setRange(0.5, 2.0)
         self.tts_speed_spinbox.setSingleStep(0.1)
         self.tts_speed_spinbox.setValue(1.0)
+        self.use_gtts_for_vi_checkbox.toggled.connect(self._on_gtts_toggled)
         self.parallel_tts_checkbox = QCheckBox(tr("chk.parallel_tts"))
         self.tts_workers_spinbox = QDoubleSpinBox()
         self.tts_workers_spinbox.setDecimals(0)

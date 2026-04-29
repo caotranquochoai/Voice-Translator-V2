@@ -10,64 +10,81 @@ class TtsMixin:
 
     # ── Exclusive TTS toggles ────────────────────────────────────────────
 
+    def _set_tts_checkbox_silent(self, checkbox, checked: bool):
+        """Set checkbox without recursively firing toggle handlers."""
+        checkbox.blockSignals(True)
+        checkbox.setChecked(checked)
+        checkbox.blockSignals(False)
+
+    def _disable_other_tts_engines(self, active_checkbox):
+        """Ensure only one explicit TTS engine checkbox is selected at a time."""
+        for cb in [
+            self.use_gtts_for_vi_checkbox,
+            self.omnivoice_checkbox,
+            self.gemini_tts_checkbox,
+            self.vieneu_turbo_checkbox,
+            self.remote_tts_checkbox,
+            self.saas_checkbox,
+        ]:
+            if cb is not active_checkbox:
+                self._set_tts_checkbox_silent(cb, False)
+
+    def _refresh_tts_option_states(self):
+        """Enable/disable engine-specific option widgets after exclusive changes."""
+        omni_on = self.omnivoice_checkbox.isChecked()
+        self.omnivoice_url_input.setEnabled(omni_on)
+        self.omnivoice_lang_input.setEnabled(omni_on)
+        self.omnivoice_test_btn.setEnabled(omni_on)
+        self.omnivoice_api_key_input.setEnabled(omni_on)
+
+        turbo_on = self.vieneu_turbo_checkbox.isChecked()
+        self.vieneu_turbo_voice_combo.setEnabled(turbo_on)
+        self.vieneu_turbo_device_combo.setEnabled(turbo_on)
+        self.turbo_clone_path_input.setEnabled(turbo_on)
+        self.turbo_clone_browse_btn.setEnabled(turbo_on)
+        self.turbo_clone_clear_btn.setEnabled(turbo_on)
+
+    @pyqtSlot(bool)
+    def _on_gtts_toggled(self, checked: bool):
+        """Exclusive: bật gTTS → tắt OmniVoice, Gemini, VieneuTurbo, Remote TTS, SaaS."""
+        if checked:
+            self._disable_other_tts_engines(self.use_gtts_for_vi_checkbox)
+        self._refresh_tts_option_states()
+
     @pyqtSlot(bool)
     def _on_omnivoice_toggled(self, checked: bool):
-        """Exclusive: bật OmniVoice → tắt Gemini, VieneuTurbo, Remote TTS, SaaS."""
+        """Exclusive: bật OmniVoice → tắt gTTS, Gemini, VieneuTurbo, Remote TTS, SaaS."""
         if checked:
-            for cb in [self.gemini_tts_checkbox, self.vieneu_turbo_checkbox,
-                       self.remote_tts_checkbox, self.saas_checkbox]:
-                cb.blockSignals(True)
-                cb.setChecked(False)
-                cb.blockSignals(False)
-        self.omnivoice_url_input.setEnabled(checked)
-        self.omnivoice_lang_input.setEnabled(checked)
-        self.omnivoice_test_btn.setEnabled(checked)
-        self.omnivoice_api_key_input.setEnabled(checked)
+            self._disable_other_tts_engines(self.omnivoice_checkbox)
+        self._refresh_tts_option_states()
 
     @pyqtSlot(bool)
     def _on_gemini_tts_toggled(self, checked: bool):
-        """Exclusive: bật Gemini → tắt OmniVoice, VieneuTurbo, Remote TTS, SaaS."""
+        """Exclusive: bật Gemini → tắt gTTS, OmniVoice, VieneuTurbo, Remote TTS, SaaS."""
         if checked:
-            for cb in [self.omnivoice_checkbox, self.vieneu_turbo_checkbox,
-                       self.remote_tts_checkbox, self.saas_checkbox]:
-                cb.blockSignals(True)
-                cb.setChecked(False)
-                cb.blockSignals(False)
+            self._disable_other_tts_engines(self.gemini_tts_checkbox)
+        self._refresh_tts_option_states()
 
     @pyqtSlot(bool)
     def _on_remote_tts_toggled(self, checked: bool):
-        """Exclusive: bật Remote TTS → tắt OmniVoice, Gemini, VieneuTurbo, SaaS."""
+        """Exclusive: bật Remote TTS → tắt gTTS, OmniVoice, Gemini, VieneuTurbo, SaaS."""
         if checked:
-            for cb in [self.omnivoice_checkbox, self.gemini_tts_checkbox,
-                       self.vieneu_turbo_checkbox, self.saas_checkbox]:
-                cb.blockSignals(True)
-                cb.setChecked(False)
-                cb.blockSignals(False)
+            self._disable_other_tts_engines(self.remote_tts_checkbox)
+        self._refresh_tts_option_states()
 
     @pyqtSlot(bool)
     def _on_turbo_toggled(self, checked: bool):
-        """Exclusive: bật VieneuTurbo → tắt OmniVoice, Gemini, Remote TTS, SaaS."""
+        """Exclusive: bật VieneuTurbo → tắt gTTS, OmniVoice, Gemini, Remote TTS, SaaS."""
         if checked:
-            for cb in [self.omnivoice_checkbox, self.gemini_tts_checkbox,
-                       self.remote_tts_checkbox, self.saas_checkbox]:
-                cb.blockSignals(True)
-                cb.setChecked(False)
-                cb.blockSignals(False)
-        self.vieneu_turbo_voice_combo.setEnabled(checked)
-        self.vieneu_turbo_device_combo.setEnabled(checked)
-        self.turbo_clone_path_input.setEnabled(checked)
-        self.turbo_clone_browse_btn.setEnabled(checked)
-        self.turbo_clone_clear_btn.setEnabled(checked)
+            self._disable_other_tts_engines(self.vieneu_turbo_checkbox)
+        self._refresh_tts_option_states()
 
     @pyqtSlot(bool)
     def _on_saas_toggled(self, checked: bool):
-        """Exclusive: bật SaaS Gateway → tắt OmniVoice, Gemini, VieneuTurbo, Remote TTS."""
+        """Exclusive: bật SaaS Gateway → tắt gTTS, OmniVoice, Gemini, VieneuTurbo, Remote TTS."""
         if checked:
-            for cb in [self.omnivoice_checkbox, self.gemini_tts_checkbox,
-                       self.vieneu_turbo_checkbox, self.remote_tts_checkbox]:
-                cb.blockSignals(True)
-                cb.setChecked(False)
-                cb.blockSignals(False)
+            self._disable_other_tts_engines(self.saas_checkbox)
+        self._refresh_tts_option_states()
 
     # ── OmniVoice local server ───────────────────────────────────────────
 

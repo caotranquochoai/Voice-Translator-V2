@@ -190,8 +190,41 @@ class SettingsMixin:
             self.min_segment_words_spinbox.setValue(settings.get("min_segment_words", 5))
             self.fragment_timeout_spinbox.setValue(settings.get("fragment_timeout", 3.0))
 
+            # TTS engine checkboxes are mutually exclusive. Load them silently,
+            # then enable only the highest-priority saved engine to prevent
+            # multiple voices from being checked/started at the same time.
+            tts_flags = {
+                "saas": bool(settings.get("saas_tts", False)),
+                "omnivoice": bool(settings.get("omnivoice_tts", False)),
+                "vieneu_turbo": bool(settings.get("vieneu_turbo", False)),
+                "gemini": bool(settings.get("gemini_tts", False)),
+                "remote": bool(settings.get("remote_tts", False)),
+                "gtts": bool(settings.get("use_gtts_for_vi", False)),
+            }
+            active_tts = next((name for name, enabled in tts_flags.items() if enabled), None)
+            for cb in [
+                self.saas_checkbox,
+                self.omnivoice_checkbox,
+                self.vieneu_turbo_checkbox,
+                self.gemini_tts_checkbox,
+                self.remote_tts_checkbox,
+                self.use_gtts_for_vi_checkbox,
+            ]:
+                self._set_tts_checkbox_silent(cb, False)
+            if active_tts == "saas":
+                self._set_tts_checkbox_silent(self.saas_checkbox, True)
+            elif active_tts == "omnivoice":
+                self._set_tts_checkbox_silent(self.omnivoice_checkbox, True)
+            elif active_tts == "vieneu_turbo":
+                self._set_tts_checkbox_silent(self.vieneu_turbo_checkbox, True)
+            elif active_tts == "gemini":
+                self._set_tts_checkbox_silent(self.gemini_tts_checkbox, True)
+            elif active_tts == "remote":
+                self._set_tts_checkbox_silent(self.remote_tts_checkbox, True)
+            elif active_tts == "gtts":
+                self._set_tts_checkbox_silent(self.use_gtts_for_vi_checkbox, True)
+
             # Gemini Live TTS
-            self.gemini_tts_checkbox.setChecked(settings.get("gemini_tts", False))
             self.gemini_api_key_input.setText(settings.get("gemini_api_key", ""))
             v_name = settings.get("gemini_voice", "Zephyr")
             v_idx  = self.gemini_voice_combo.findText(v_name)
@@ -200,7 +233,6 @@ class SettingsMixin:
 
             # VieNeu Turbo v2
             from tts_module import VieneuTurboThread, OmniVoiceTtsThread
-            self.vieneu_turbo_checkbox.setChecked(settings.get("vieneu_turbo", False))
             t_voice = settings.get("vieneu_turbo_voice", VieneuTurboThread.PRESET_VOICES[0])
             t_idx   = self.vieneu_turbo_voice_combo.findText(t_voice)
             if t_idx != -1:
@@ -216,7 +248,6 @@ class SettingsMixin:
             )
 
             # OmniVoice TTS
-            self.omnivoice_checkbox.setChecked(settings.get("omnivoice_tts", False))
             self.omnivoice_url_input.setText(
                 settings.get("omnivoice_url", OmniVoiceTtsThread.DEFAULT_URL)
             )
@@ -236,7 +267,6 @@ class SettingsMixin:
             )
 
             # SaaS Gateway TTS (v1.8)
-            self.saas_checkbox.setChecked(settings.get("saas_tts", False))
             self.saas_url_input.setText(settings.get("saas_url", ""))
             self.saas_api_key_input.setText(settings.get("saas_api_key", ""))
             self.saas_lang_input.setText(settings.get("saas_lang", "vi"))
@@ -244,6 +274,7 @@ class SettingsMixin:
             self.saas_upload_path_input.setText(settings.get("saas_upload_path", ""))
             self.saas_upload_name_input.setText(settings.get("saas_upload_name", ""))
             self.saas_upload_ref_text_input.setText(settings.get("saas_ref_text", ""))
+            self._refresh_tts_option_states()
 
             logging.info(f"Settings loaded from {self.config_file}")
         except Exception as e:
