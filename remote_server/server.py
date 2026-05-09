@@ -13,10 +13,12 @@ import struct
 import asyncio
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from typing import Optional
+import base64
 
 import numpy as np
 import scipy.io.wavfile as wavfile
-from fastapi import FastAPI, File, UploadFile, Header, HTTPException, Depends
+from fastapi import FastAPI, File, Form, UploadFile, Header, HTTPException, Depends
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
@@ -55,10 +57,37 @@ logging.info(f"[Server] TTS workers: {_TTS_WORKERS}")
 
 # ─── API Key Auth ────────────────────────────────────────────────────────────
 async def verify_api_key(x_api_key: str = Header(...)):
-    """Dependency: xác thực API Key ở mọi endpoint được bảo vệ."""
+    """Dependency: xác thực API Key ở mọi endpoint legacy được bảo vệ."""
     configured_key = SERVER_CONFIG.get("api_key", "")
     if not configured_key or x_api_key != configured_key:
         raise HTTPException(status_code=403, detail="Invalid or missing API Key")
+
+
+def _openai_error(message: str, code: str, status_code: int = 400):
+    """Tạo lỗi JSON gần chuẩn OpenAI cho các endpoint /v1/*."""
+    raise HTTPException(
+        status_code=status_code,
+        detail={
+            "error": {
+                "message": message,
+                "type": "invalid_request_error",
+                "param": None,
+                "code": code,
+            }
+        },
+    )
+
+
+async def verify_bearer_token(authorization: Optional[str] = Header(None)):
+    """Dependency: xác thực Authorization: Bearer <api_key> cho API OpenAI-compatible."""
+    configured_key = SERVER_CONFIG.get("api_key", "")
+    if not configured_key:
+        _openai_error("Server API key is not configured", "server_auth_not_configured", 401)
+    if not authorization or not authorization.lower().startswith("bearer "):
+        _openai_error("Missing Authorization Bearer token", "missing_api_key", 401)
+    token = authorization.split(" ", 1)[1].strip()
+    if token != configured_key:
+        _openai_error("Invalid authentication credentials", "invalid_api_key", 401)
 
 
 # ─── LMDeploy TTS Wrapper ─────────────────────────────────────────────────────
@@ -95,6 +124,11 @@ class LMDeployTTSWrapper:
         self.cached_ref_codes = []
         self.cached_ref_phonemes = ""
 
+        self._preset_voices = {}
+        self._default_voice = None
+        self._active_voice_id = None
+        self._load_preset_voices()
+
         # Prefetch special tokens
         self._speech_end_id = self._tokenizer.convert_tokens_to_ids("<|SPEECH_GENERATION_END|>")
         self._text_replace_id = self._tokenizer.convert_tokens_to_ids("<|TEXT_REPLACE|>")
@@ -107,10 +141,71 @@ class LMDeployTTSWrapper:
         self._RE_SPEECH = _re.compile(r"<\|speech_(\d+)\|>")
         logging.info("[TTS/lmdeploy] TurboMind pipeline ready.")
 
+    def _load_preset_voices(self):
+        candidates = [
+            os.path.join(VOICES_DIR, "voices.json"),
+            os.path.join(VOICES_DIR, "voices.local.json"),
+        ]
+        for path in candidates:
+            if not os.path.isfile(path):
+                continue
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                presets = data.get("presets", {})
+                if isinstance(presets, dict):
+                    self._preset_voices.update(presets)
+                    logging.info(f"[TTS/lmdeploy] Loaded {len(presets)} preset voice(s) from {path}")
+                if data.get("default_voice") and not self._default_voice:
+                    self._default_voice = data.get("default_voice")
+            except Exception as e:
+                logging.warning(f"[TTS/lmdeploy] Cannot load voices file {path}: {e}")
+        if self._default_voice is None and self._preset_voices:
+            self._default_voice = next(iter(self._preset_voices))
+        if self._default_voice:
+            try:
+                self.set_preset_voice(self._default_voice)
+            except Exception as e:
+                logging.warning(f"[TTS/lmdeploy] Cannot activate default preset voice {self._default_voice}: {e}")
+
+    def list_preset_voices(self):
+        return [
+            {
+                "id": vid,
+                "description": data.get("description", vid) if isinstance(data, dict) else vid,
+                "is_default": vid == self._default_voice,
+                "is_active": vid == self._active_voice_id,
+                "codes_count": len(data.get("codes", [])) if isinstance(data, dict) else 0,
+            }
+            for vid, data in self._preset_voices.items()
+        ]
+
+    def get_preset_voice(self, voice_id=None):
+        vid = (voice_id or self._default_voice or "").strip()
+        if not vid:
+            raise ValueError("No voice_id specified and no default voice available.")
+        if vid not in self._preset_voices:
+            raise ValueError(f"Voice '{vid}' not found. Available: {list(self._preset_voices.keys())}")
+        voice = self._preset_voices[vid]
+        if not isinstance(voice, dict) or "codes" not in voice or "text" not in voice:
+            raise ValueError(f"Voice '{vid}' is invalid; expected codes + text.")
+        return voice
+
+    def set_preset_voice(self, voice_id=None):
+        vid = (voice_id or self._default_voice or "").strip()
+        voice = self.get_preset_voice(vid)
+        self.cached_ref_codes = [int(x) for x in voice.get("codes", [])]
+        ref_text = voice.get("text", "") or ""
+        self.cached_ref_phonemes = self._g2p.phonemize_batch([self._normalizer.normalize(ref_text)])[0] if ref_text else ""
+        self._active_voice_id = vid
+        logging.info(f"[TTS/lmdeploy] Preset voice active: {vid} | codes={len(self.cached_ref_codes)} | ref_text_len={len(ref_text)}")
+        return {"id": vid, "description": voice.get("description", vid), "codes_count": len(self.cached_ref_codes)}
+
     def set_reference_voice(self, ref_audio_path=None, ref_text=None):
         import torch, librosa
         self.cached_ref_codes = []
         self.cached_ref_phonemes = ""
+        self._active_voice_id = None
         if ref_audio_path and ref_text:
             try:
                 wav, _ = librosa.load(ref_audio_path, sr=16000, mono=True)
@@ -142,11 +237,13 @@ class LMDeployTTSWrapper:
             all_ids = all_ids[:sr_idx] + [self._speech_start_id]
         return self._tokenizer.decode(all_ids)
 
-    def infer(self, text: str):
+    def infer(self, text: str, voice: str = None):
         import numpy as np
         if not text.strip():
             return np.array([], dtype=np.float32)
         try:
+            if voice and voice not in ("default", "alloy", "echo", "fable", "onyx", "nova", "shimmer"):
+                self.set_preset_voice(voice)
             prompt = self._build_prompt_str(text)
             result = self._pipe(prompt, gen_config=self._gen_cfg)
             output_str = result.text if hasattr(result, "text") else str(result)
@@ -162,12 +259,14 @@ class LMDeployTTSWrapper:
             import numpy as np
             return np.array([], dtype=np.float32)
 
-    def stream_infer(self, text: str, chunk_tokens: int = 50):
+    def stream_infer(self, text: str, chunk_tokens: int = 50, voice: str = None):
         """Fallback: lmdeploy stream dung generator; decode tung 50 speech tokens."""
         import numpy as np
         if not text.strip():
             return
         try:
+            if voice and voice not in ("default", "alloy", "echo", "fable", "onyx", "nova", "shimmer"):
+                self.set_preset_voice(voice)
             prompt = self._build_prompt_str(text)
             speech_buf = []
             for response in self._pipe.stream_infer(prompt, gen_config=self._gen_cfg):
@@ -237,6 +336,112 @@ async def load_models():
 
 
 
+# ─── Shared helpers for legacy + OpenAI-compatible endpoints ─────────────────
+def _decode_audio_upload_to_float32(audio_bytes: bytes):
+    """Decode WAV/FLAC bytes -> mono float32 numpy array + sample_rate."""
+    try:
+        import soundfile as sf
+        audio_data, sample_rate = sf.read(io.BytesIO(audio_bytes), dtype="float32", always_2d=False)
+    except Exception:
+        sample_rate, audio_data = wavfile.read(io.BytesIO(audio_bytes))
+        if audio_data.dtype == np.int16:
+            audio_data = audio_data.astype(np.float32) / 32767.0
+        elif audio_data.dtype == np.float32:
+            audio_data = audio_data.astype(np.float32)
+        else:
+            audio_data = audio_data.astype(np.float32)
+
+    if audio_data.ndim > 1:
+        audio_data = audio_data[:, 0]
+    return audio_data.astype(np.float32), sample_rate
+
+
+def _run_whisper_transcription(audio_float: np.ndarray, language: Optional[str] = None) -> str:
+    """Run faster-whisper transcription and return merged text."""
+    kwargs = {"beam_size": 5, "condition_on_previous_text": False}
+    if language:
+        kwargs["language"] = language
+    segments, _ = whisper_model.transcribe(audio_float, **kwargs)
+    return " ".join([seg.text for seg in segments]).strip()
+
+
+def _apply_tts_speed(audio_data: np.ndarray, speed: float) -> np.ndarray:
+    if speed == 1.0:
+        return audio_data
+    try:
+        import librosa
+        return librosa.effects.time_stretch(audio_data, rate=speed).astype(np.float32)
+    except Exception as e:
+        logging.warning(f"[TTS] Speed adjustment failed: {e}")
+        return audio_data
+
+
+def _encode_audio_bytes(audio_data: np.ndarray, response_format: str = "wav", sample_rate: int = 24000):
+    """Encode float32 audio to requested OpenAI-compatible binary format."""
+    fmt = (response_format or "wav").lower()
+    audio_data = np.asarray(audio_data, dtype=np.float32)
+    audio_i16 = np.clip(audio_data * 32767, -32768, 32767).astype(np.int16)
+
+    if fmt == "pcm":
+        return audio_i16.tobytes(), "audio/pcm"
+    if fmt == "flac":
+        import soundfile as sf
+        buf = io.BytesIO()
+        sf.write(buf, audio_data, sample_rate, format="FLAC")
+        return buf.getvalue(), "audio/flac"
+    if fmt in ("wav", "mp3", "opus", "aac"):
+        # VieNeu local chỉ encode native WAV/FLAC/PCM; các format OpenAI khác fallback WAV.
+        buf = io.BytesIO()
+        wavfile.write(buf, sample_rate, audio_i16)
+        return buf.getvalue(), "audio/wav"
+    _openai_error(f"Unsupported response_format: {response_format}", "unsupported_response_format", 400)
+
+
+def _encode_audio_response(audio_data: np.ndarray, response_format: str = "wav", sample_rate: int = 24000):
+    content, media_type = _encode_audio_bytes(audio_data, response_format, sample_rate)
+    return Response(content=content, media_type=media_type)
+
+
+async def _synthesize_audio_float32(text: str, speed: float = 1.0, voice: str = None) -> np.ndarray:
+    """Run TTS inference in executor and return float32 PCM."""
+    if not text or not text.strip():
+        _openai_error("Input text is required", "input_required", 400)
+    loop = asyncio.get_event_loop()
+    audio_data = await loop.run_in_executor(_tts_executor, lambda: tts_engine.infer(text, voice=voice))
+    if audio_data is None or len(audio_data) == 0:
+        raise HTTPException(status_code=500, detail="TTS returned empty audio.")
+    return _apply_tts_speed(np.asarray(audio_data, dtype=np.float32), speed)
+
+
+def _iter_tts_audio_chunks(text: str, speed: float, response_format: str, stream_format: str, voice: str = None):
+    """Yield OpenAI-compatible TTS streaming bytes. No legacy length-prefix."""
+    fmt = (response_format or "flac").lower()
+    s_fmt = (stream_format or "raw").lower()
+
+    def _iter_audio_arrays():
+        if hasattr(tts_engine, "stream_infer"):
+            yield from tts_engine.stream_infer(text, voice=voice)
+        else:
+            yield tts_engine.infer(text, voice=voice)
+
+    for wav_chunk in _iter_audio_arrays():
+        if wav_chunk is None or len(wav_chunk) == 0:
+            continue
+        wav_chunk = _apply_tts_speed(np.asarray(wav_chunk, dtype=np.float32), speed)
+        chunk_bytes, _media_type = _encode_audio_bytes(wav_chunk, fmt, 24000)
+        if s_fmt == "sse":
+            payload = json.dumps({
+                "type": "audio.delta",
+                "audio": base64.b64encode(chunk_bytes).decode("ascii"),
+            }, ensure_ascii=False)
+            yield f"data: {payload}\n\n".encode("utf-8")
+        else:
+            yield chunk_bytes
+
+    if s_fmt == "sse":
+        yield b'data: {"type":"audio.done"}\n\n'
+
+
 # ─── Endpoints ────────────────────────────────────────────────────────────────
 @app.get("/health")
 async def health():
@@ -266,27 +471,8 @@ async def transcribe(
 
     try:
         audio_bytes = await file.read()
-        wav_io = io.BytesIO(audio_bytes)
-        sample_rate, audio_data = wavfile.read(wav_io)
-
-        # Chuẩn hoá về float32
-        if audio_data.dtype == np.int16:
-            audio_float = audio_data.astype(np.float32) / 32767.0
-        elif audio_data.dtype == np.float32:
-            audio_float = audio_data
-        else:
-            audio_float = audio_data.astype(np.float32)
-
-        # Mono: nếu stereo thì lấy kênh đầu
-        if audio_float.ndim > 1:
-            audio_float = audio_float[:, 0]
-
-        kwargs = {"beam_size": 5, "condition_on_previous_text": False}
-        if language:
-            kwargs["language"] = language
-
-        segments, _ = whisper_model.transcribe(audio_float, **kwargs)
-        text = " ".join([seg.text for seg in segments]).strip()
+        audio_float, _sample_rate = _decode_audio_upload_to_float32(audio_bytes)
+        text = _run_whisper_transcription(audio_float, language)
 
         logging.info(f"[STT] Transcribed ({language}): {text[:80]}{'...' if len(text) > 80 else ''}")
         return {"text": text}
@@ -299,6 +485,16 @@ async def transcribe(
 class TTSRequest(BaseModel):
     text: str
     speed: float = 1.0
+    voice: str = "default"
+
+
+class OpenAITTSRequest(BaseModel):
+    model: str = "tts-1"
+    input: str
+    voice: str = "default"
+    response_format: str = "wav"
+    speed: float = 1.0
+    stream_format: str = "raw"
 
 
 @app.post("/tts", dependencies=[Depends(verify_api_key)])
@@ -311,25 +507,9 @@ async def synthesize(request: TTSRequest):
         raise HTTPException(status_code=503, detail="TTS model not loaded.")
 
     try:
-        logging.info(f"[TTS] Synthesizing (speed={request.speed:.2f}x): {request.text[:60]}")
-
-        loop = asyncio.get_event_loop()
-        audio_data = await loop.run_in_executor(_tts_executor, tts_engine.infer, request.text)
-
-        if len(audio_data) == 0:
-            raise HTTPException(status_code=500, detail="TTS returned empty audio.")
-
-        if request.speed != 1.0:
-            try:
-                import librosa
-                audio_data = librosa.effects.time_stretch(audio_data, rate=request.speed)
-            except Exception as e:
-                logging.warning(f"[TTS] Speed adjustment failed: {e}")
-
-        audio_int16 = np.clip(audio_data * 32767, -32768, 32767).astype(np.int16)
-        wav_io = io.BytesIO()
-        wavfile.write(wav_io, 24000, audio_int16)
-        return Response(content=wav_io.getvalue(), media_type="audio/wav")
+        logging.info(f"[TTS] Synthesizing voice={request.voice} (speed={request.speed:.2f}x): {request.text[:60]}")
+        audio_data = await _synthesize_audio_float32(request.text, request.speed, request.voice)
+        return _encode_audio_response(audio_data, "wav", 24000)
 
     except HTTPException:
         raise
@@ -350,12 +530,13 @@ async def stream_synthesize(request: TTSRequest):
 
     speed = request.speed
     text  = request.text
-    logging.info(f"[TTS/stream] '{text[:60]}' speed={speed:.2f}x")
+    voice = request.voice
+    logging.info(f"[TTS/stream] voice={voice} '{text[:60]}' speed={speed:.2f}x")
 
     def _generate():
         import soundfile as sf
         try:
-            for wav_chunk in tts_engine.stream_infer(text):
+            for wav_chunk in tts_engine.stream_infer(text, voice=voice):
                 if len(wav_chunk) == 0:
                     continue
                 if speed != 1.0:
@@ -376,10 +557,100 @@ async def stream_synthesize(request: TTSRequest):
 
     return StreamingResponse(_generate(), media_type="application/octet-stream")
 
+@app.get("/v1/models", dependencies=[Depends(verify_bearer_token)])
+async def openai_models():
+    """OpenAI-compatible model list."""
+    whisper_name = SERVER_CONFIG.get("whisper_model", "large-v3")
+    tts_name = SERVER_CONFIG.get("vntts_model", "pnnbao-ump/VieNeu-TTS-0.3B")
+    data = [
+        {"id": "whisper-1", "object": "model", "created": 0, "owned_by": "voice-remote-server"},
+        {"id": f"whisper-{whisper_name}", "object": "model", "created": 0, "owned_by": "voice-remote-server"},
+        {"id": "tts-1", "object": "model", "created": 0, "owned_by": "voice-remote-server"},
+        {"id": "tts-1-hd", "object": "model", "created": 0, "owned_by": "voice-remote-server"},
+        {"id": "vieneu-tts", "object": "model", "created": 0, "owned_by": "voice-remote-server"},
+        {"id": tts_name, "object": "model", "created": 0, "owned_by": "voice-remote-server"},
+    ]
+    return {"object": "list", "data": data}
+
+
+@app.post("/v1/audio/transcriptions", dependencies=[Depends(verify_bearer_token)])
+async def openai_transcriptions(
+    file: UploadFile = File(...),
+    model: str = Form("whisper-1"),
+    language: Optional[str] = Form(None),
+    prompt: Optional[str] = Form(None),
+    response_format: str = Form("json"),
+    temperature: Optional[float] = Form(None),
+):
+    """OpenAI-compatible audio transcription endpoint."""
+    del model, prompt, temperature
+    if whisper_model is None:
+        raise HTTPException(status_code=503, detail="STT model not loaded. Set enable_stt=true in config.json.")
+    try:
+        audio_bytes = await file.read()
+        audio_float, _sample_rate = _decode_audio_upload_to_float32(audio_bytes)
+        text = _run_whisper_transcription(audio_float, language)
+        logging.info(f"[OpenAI/STT] Transcribed ({language or 'auto'}): {text[:80]}{'...' if len(text) > 80 else ''}")
+        if response_format == "text":
+            return Response(content=text, media_type="text/plain; charset=utf-8")
+        if response_format in ("json", "verbose_json"):
+            return {"text": text}
+        _openai_error(f"Unsupported response_format: {response_format}", "unsupported_response_format", 400)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logging.error(f"[OpenAI/STT] Error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/v1/audio/speech", dependencies=[Depends(verify_bearer_token)])
+async def openai_speech(request: OpenAITTSRequest):
+    """OpenAI-compatible non-streaming audio speech endpoint."""
+    if tts_engine is None:
+        raise HTTPException(status_code=503, detail="TTS model not loaded.")
+    try:
+        logging.info(
+            f"[OpenAI/TTS] Speech model={request.model} voice={request.voice} "
+            f"format={request.response_format} speed={request.speed:.2f}x: {request.input[:60]}"
+        )
+        audio_data = await _synthesize_audio_float32(request.input, request.speed, request.voice)
+        return _encode_audio_response(audio_data, request.response_format, 24000)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logging.error(f"[OpenAI/TTS] Error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/v1/audio/speech/stream", dependencies=[Depends(verify_bearer_token)])
+async def openai_speech_stream(request: OpenAITTSRequest):
+    """OpenAI-compatible streaming audio speech endpoint: raw audio bytes or SSE."""
+    if tts_engine is None:
+        raise HTTPException(status_code=503, detail="TTS model not loaded.")
+    if not request.input or not request.input.strip():
+        _openai_error("Input text is required", "input_required", 400)
+
+    stream_format = (request.stream_format or "raw").lower()
+    response_format = (request.response_format or "flac").lower()
+    if stream_format not in ("raw", "sse"):
+        _openai_error(f"Unsupported stream_format: {request.stream_format}", "unsupported_stream_format", 400)
+
+    logging.info(
+        f"[OpenAI/TTS/stream] model={request.model} voice={request.voice} "
+        f"format={response_format} stream={stream_format} speed={request.speed:.2f}x: {request.input[:60]}"
+    )
+    media_type = "text/event-stream" if stream_format == "sse" else _encode_audio_bytes(
+        np.zeros(1, dtype=np.float32), response_format, 24000)[1]
+    return StreamingResponse(
+        _iter_tts_audio_chunks(request.input, request.speed, response_format, stream_format, request.voice),
+        media_type=media_type,
+    )
+
+
 @app.post("/tts/set_voice", dependencies=[Depends(verify_api_key)])
 async def set_voice(
     file: UploadFile = File(..., description="WAV reference audio (16kHz mono)"),
-    ref_text: str = "",
+    ref_text: str = Form(""),   # phai khai bao Form() de parse tu multipart body
 ):
     """
     Upload giong mau + ref_text de server dung cho Voice Cloning.
@@ -419,6 +690,35 @@ async def clear_voice():
     current_voice_info = {"voice_file": None, "ref_text": None, "active": False}
     logging.info("[TTS] Voice cleared — using default voice.")
     return {"status": "ok", "voice_active": False}
+
+
+@app.get("/tts/voices", dependencies=[Depends(verify_api_key)])
+async def list_voices():
+    """List preset voices loaded by the TTS engine."""
+    if tts_engine is None:
+        raise HTTPException(status_code=503, detail="TTS model not loaded.")
+    if hasattr(tts_engine, "list_preset_voices"):
+        return {"voices": tts_engine.list_preset_voices()}
+    return {"voices": []}
+
+
+@app.post("/tts/voices/select", dependencies=[Depends(verify_api_key)])
+async def select_voice(payload: dict):
+    """Select a preset voice as active runtime voice."""
+    global current_voice_info
+    if tts_engine is None:
+        raise HTTPException(status_code=503, detail="TTS model not loaded.")
+    voice_id = str(payload.get("voice_id") or payload.get("voice") or "").strip()
+    if not voice_id:
+        raise HTTPException(status_code=400, detail="voice_id is required")
+    if not hasattr(tts_engine, "set_preset_voice"):
+        raise HTTPException(status_code=501, detail="TTS engine does not support preset voices")
+    try:
+        info = tts_engine.set_preset_voice(voice_id)
+        current_voice_info = {"voice_file": None, "ref_text": None, "active": True, "voice_id": info.get("id"), "preset": True}
+        return {"status": "ok", "voice": info}
+    except Exception as e:
+        raise HTTPException(status_code=404, detail=str(e))
 
 
 @app.get("/tts/voice_info", dependencies=[Depends(verify_api_key)])

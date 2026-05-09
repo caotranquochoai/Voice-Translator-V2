@@ -551,6 +551,180 @@ class VieneuSoundDeviceThread(TtsBaseThread):
 
 
 # =====================================================================================
+# OpenAI-compatible TTS Thread
+# =====================================================================================
+class OpenAITtsThread(TtsBaseThread):
+    """TTS thread gọi endpoint OpenAI-compatible /v1/audio/speech và phát qua sounddevice."""
+
+    DEFAULT_BASE_URL = "https://api.openai.com/v1"
+    DEFAULT_MODEL = "tts-1"
+    DEFAULT_VOICE = "alloy"
+    DEFAULT_FORMAT = "wav"
+
+    def __init__(self, translate_queue, device_index, base_url="", api_key="",
+                 model="tts-1", voice="alloy", response_format="wav",
+                 speed=1.0, timeout=60, sample_rate=24000, parent=None):
+        super().__init__(translate_queue, parent)
+        self.device_index = device_index
+        self.base_url = (base_url or self.DEFAULT_BASE_URL).rstrip("/")
+        self.api_key = api_key
+        self.model = model or self.DEFAULT_MODEL
+        self.voice = voice or self.DEFAULT_VOICE
+        self.response_format = (response_format or self.DEFAULT_FORMAT).lower()
+        self.speed = speed
+        self.timeout = int(timeout or 60)
+        self.sample_rate = sample_rate
+        self.stream = None
+        self.generator_thread = None
+        self.playback_chunks = collections.deque()
+        self.current_play_chunk = np.array([], dtype=np.float32)
+        self.play_chunk_pos = 0
+        self.buffer_lock = threading.Lock()
+
+    def _speech_url(self):
+        base = self.base_url.rstrip("/")
+        if base.endswith("/v1"):
+            return f"{base}/audio/speech"
+        return f"{base}/v1/audio/speech"
+
+    def _headers(self):
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
+
+    @staticmethod
+    def _decode_audio_bytes(audio_bytes: bytes, response_format: str, sample_rate: int):
+        import soundfile as sf
+        fmt = (response_format or "wav").lower()
+        if fmt == "pcm":
+            pcm = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+            return pcm, sample_rate
+        audio_data, sr = sf.read(io.BytesIO(audio_bytes), dtype="float32")
+        if getattr(audio_data, "ndim", 1) > 1:
+            audio_data = np.mean(audio_data, axis=1).astype(np.float32)
+        return audio_data.astype(np.float32), sr
+
+    def _request_speech(self, text: str):
+        import requests
+        payload = {
+            "model": self.model,
+            "input": text,
+            "voice": self.voice,
+            "response_format": self.response_format,
+            "speed": float(self.speed),
+        }
+        resp = requests.post(
+            self._speech_url(),
+            headers=self._headers(),
+            json=payload,
+            timeout=self.timeout,
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+        return resp.content
+
+    @staticmethod
+    def health_check(base_url: str, api_key: str = "", timeout: float = 8.0):
+        import requests
+        base = (base_url or OpenAITtsThread.DEFAULT_BASE_URL).rstrip("/")
+        url = f"{base}/models" if base.endswith("/v1") else f"{base}/v1/models"
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        try:
+            resp = requests.get(url, headers=headers, timeout=timeout)
+            return resp.status_code == 200
+        except Exception:
+            return False
+
+    def _audio_generator(self):
+        while self._is_running:
+            if self._is_paused:
+                time.sleep(0.1)
+                continue
+            try:
+                text_to_speak = self.translate_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            try:
+                logging.info(f"[OpenAI TTS] Generating: '{text_to_speak[:80]}'")
+                audio_bytes = self._request_speech(text_to_speak)
+                audio_data, sr = self._decode_audio_bytes(
+                    audio_bytes, self.response_format, self.sample_rate
+                )
+                if sr != self.sample_rate:
+                    try:
+                        import librosa
+                        audio_data = librosa.resample(audio_data, orig_sr=sr, target_sr=self.sample_rate)
+                    except Exception as e:
+                        logging.warning(f"[OpenAI TTS] Resample skipped ({sr}->{self.sample_rate}): {e}")
+                if len(audio_data) > 0:
+                    with self.buffer_lock:
+                        self.playback_chunks.append(audio_data)
+                    self._save_cur_text = text_to_speak
+                    self._record_chunk(audio_data)
+                    self._flush_sentence()
+            except Exception as e:
+                error_msg = f"OpenAI TTS error: {e}"
+                logging.error(error_msg)
+                self.error.emit(error_msg)
+        logging.info("OpenAI-compatible TTS generator finished.")
+
+    def _playback_callback(self, outdata, frames, time_info, status):
+        if status:
+            logging.warning(f"OpenAI TTS callback: {status}")
+        out_idx = 0
+        with self.buffer_lock:
+            while out_idx < frames:
+                if self.play_chunk_pos >= len(self.current_play_chunk):
+                    if self.playback_chunks:
+                        self.current_play_chunk = self.playback_chunks.popleft()
+                        self.play_chunk_pos = 0
+                    else:
+                        break
+                frames_needed = frames - out_idx
+                frames_avail = len(self.current_play_chunk) - self.play_chunk_pos
+                to_copy = min(frames_needed, frames_avail)
+                outdata[out_idx:out_idx + to_copy] = self.current_play_chunk[
+                    self.play_chunk_pos:self.play_chunk_pos + to_copy].reshape(-1, 1)
+                self.play_chunk_pos += to_copy
+                out_idx += to_copy
+            if out_idx < frames:
+                outdata[out_idx:] = 0
+
+    def run(self):
+        self._is_running = True
+        self._is_paused = False
+        logging.info(f"OpenAI-compatible TTS started -> {self._speech_url()}")
+        try:
+            self.generator_thread = threading.Thread(target=self._audio_generator, daemon=True)
+            self.generator_thread.start()
+            self.stream = sd.OutputStream(
+                samplerate=self.sample_rate,
+                device=self.device_index,
+                channels=1,
+                dtype="float32",
+                callback=self._playback_callback,
+            )
+            self.stream.start()
+            while self._is_running:
+                self.msleep(100)
+        except Exception as e:
+            self.error.emit(f"OpenAI TTS error: {e}")
+        finally:
+            if self.stream:
+                self.stream.stop()
+                self.stream.close()
+            if self.generator_thread:
+                self._is_running = False
+                self.generator_thread.join(timeout=2)
+            logging.info("OpenAI-compatible TTS finished.")
+
+    def stop(self):
+        logging.info("Stopping OpenAI-compatible TTS.")
+        self._is_running = False
+
+
+# =====================================================================================
 # Remote VieNeu TTS Thread
 # =====================================================================================
 class RemoteVieneuThread(TtsBaseThread):
@@ -571,11 +745,16 @@ class RemoteVieneuThread(TtsBaseThread):
         self.current_play_chunk = np.array([], dtype=np.float32)
         self.play_chunk_pos = 0
         self.buffer_lock = threading.Lock()
+        # --- Luu thong tin voice de tu dong re-upload khi pipeline restart ---
+        self._last_voice_path = ""
+        self._last_voice_text = ""
 
     def upload_reference_voice(self, wav_path: str, ref_text: str) -> dict:
         """Upload WAV mau len server de dung Voice Cloning (POST /tts/set_voice)."""
         import requests
         import os as _os
+        if not wav_path or not _os.path.isfile(wav_path):
+            return {"error": f"File khong ton tai: {wav_path}"}
         try:
             with open(wav_path, "rb") as f:
                 resp = requests.post(
@@ -585,9 +764,50 @@ class RemoteVieneuThread(TtsBaseThread):
                     headers={"X-API-Key": self.remote_api_key},
                     timeout=30,
                 )
-            return resp.json() if resp.status_code == 200 else {"error": f"HTTP {resp.status_code}: {resp.text[:200]}"}
+            result = resp.json() if resp.status_code == 200 else {"error": f"HTTP {resp.status_code}: {resp.text[:200]}"}
+            if "error" not in result:
+                # Luu lai de tu dong re-upload khi pipeline restart
+                self._last_voice_path = wav_path
+                self._last_voice_text = ref_text
+                logging.info(f"[Remote TTS] Voice cached (local): {wav_path}")
+            return result
         except Exception as e:
             return {"error": str(e)}
+
+    def _re_upload_voice_if_needed(self):
+        """Kiem tra va tu dong re-upload voice len server khi pipeline bat dau."""
+        if not self._last_voice_path:
+            return  # Chua tung set voice, bo qua
+        import requests
+        try:
+            # Kiem tra server co dang dung dung voice khong
+            resp = requests.get(
+                f"{self.remote_url}/tts/voice_info",
+                headers={"X-API-Key": self.remote_api_key},
+                timeout=5,
+            )
+            if resp.status_code == 200:
+                info = resp.json()
+                if info.get("active") and info.get("voice_file"):
+                    logging.info(f"[Remote TTS] Server da co voice: {info['voice_file']} — bo qua re-upload.")
+                    return
+        except Exception:
+            pass  # Server chua san sang — van thu upload
+
+        logging.info(f"[Remote TTS] Re-uploading voice: {self._last_voice_path}")
+        result = self.upload_reference_voice(self._last_voice_path, self._last_voice_text)
+        if "error" in result:
+            logging.warning(f"[Remote TTS] Re-upload that bai: {result['error']}")
+        else:
+            logging.info(f"[Remote TTS] Re-upload OK: {result.get('voice_file')}")
+
+    def set_custom_voice(self, wav_path: str, ref_text: str = ""):
+        """API tuong thich voi pipeline_mixin — luu va upload voice."""
+        self._last_voice_path = wav_path
+        self._last_voice_text = ref_text
+        result = self.upload_reference_voice(wav_path, ref_text)
+        logging.info(f"[Remote TTS] set_custom_voice: {result}")
+        return result
 
     def clear_reference_voice(self) -> dict:
         """Reset ve giong mac dinh (POST /tts/clear_voice)."""
@@ -598,7 +818,11 @@ class RemoteVieneuThread(TtsBaseThread):
                 headers={"X-API-Key": self.remote_api_key},
                 timeout=10,
             )
-            return resp.json() if resp.status_code == 200 else {"error": f"HTTP {resp.status_code}"}
+            result = resp.json() if resp.status_code == 200 else {"error": f"HTTP {resp.status_code}"}
+            if "error" not in result:
+                self._last_voice_path = ""
+                self._last_voice_text = ""
+            return result
         except Exception as e:
             return {"error": str(e)}
 
@@ -722,6 +946,8 @@ class RemoteVieneuThread(TtsBaseThread):
         self._is_running = True
         self._is_paused = False
         logging.info(f"Remote VieNeu TTS started -> {self.remote_url}")
+        # Tu dong re-upload voice neu server bi restart (session Kaggle/Colab moi)
+        self._re_upload_voice_if_needed()
         try:
             self.generator_thread = threading.Thread(target=self._audio_generator, daemon=True)
             self.generator_thread.start()
@@ -748,54 +974,79 @@ class RemoteVieneuThread(TtsBaseThread):
 
 
 # =====================================================================================
-# VieNeu TTS v2 Turbo Thread (GGUF + ONNX, CPU/GPU)
+# VieNeu TTS v2 New Thread (Qwen3ForCausalLM + DistillNeuCodec)
 # =====================================================================================
 class VieneuTurboThread(TtsBaseThread):
     """
-    TTS engine dung VieNeu-TTS-v2 Turbo (GGUF backbone + ONNX decoder).
-    - Chay CPU hoac GPU (n_gpu_layers=-1 khi device='cuda')
-    - Ho tro song ngu Anh-Viet tu nhien qua sea-g2p
-    - 4 giong preset co dinh, khong can Voice Cloning
-    - Streaming tung chunk de giam latency
-    Cai dat: pip install vieneu
+    TTS engine dung VieNeu-TTS-v2-New (Qwen3 + DistillNeuCodec).
+    - Tu dong git clone model tu HuggingFace neu chua co local
+    - Streaming tung chunk ~200ms (first-audio latency thap)
+    - Voice cloning qua set_reference_voice()
+    - Preset voices tu voices.json (nhieu giong hon phien ban Turbo cu)
+
+    Interface 100% tuong thich Turbo cu:
+    - Cung constructor signature (voice_name, speed, tts_device, custom_voice_path)
+    - Cung set_custom_voice() / clear_custom_voice()
+    - Cung PRESET_VOICES / PRESET_VOICES_MAP class vars
     """
 
-    # Danh sach giong preset theo SDK thuc te tren may chay
-    # Key phai khop voi ten SDK tra ve tu list_preset_voices()
-    PRESET_VOICES_MAP = {
-        "Xuân Vĩnh (Nam - Miền Nam)": "Xuân Vĩnh (Nam - Miền Nam)",
-        "Đoan Trang (Nữ - Miền Bắc)": "Đoan Trang (Nữ - Miền Bắc)",
-        "Thục Đoan (Nữ - Miền Nam)": "Thục Đoan (Nữ - Miền Nam)",
-        "Phạm Tuyên (Nam - Miền Bắc)": "Phạm Tuyên (Nam - Miền Bắc)",
-    }
-    PRESET_VOICES = list(PRESET_VOICES_MAP.keys())  # cho UI dropdown
+    _VOICES_JSON_PATH = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "VieNeu-TTS-v2-New", "VieNeu-TTS-v2", "voices.json"
+    )
+
+    # Lazy-init khi _load_engine() chay lan dau
+    PRESET_VOICES_MAP: dict = None  # type: ignore[assignment]
+    PRESET_VOICES:     list = []
+
+    @classmethod
+    def _build_preset_map(cls) -> dict:
+        """Doc voices.json cua ban New -> {description: voice_id}."""
+        import json
+        try:
+            with open(cls._VOICES_JSON_PATH, encoding="utf-8") as f:
+                data = json.load(f)
+            presets = data.get("presets", {})
+            result = {}
+            for vid, vdata in presets.items():
+                desc = vdata.get("description", vid)
+                result[desc] = vid
+            return result
+        except Exception as e:
+            logging.warning(f"[VieneuNew] Cannot load voices.json: {e}")
+            return {
+                "Thanh Binh (nam mien Bac)":  "Binh",
+                "Pham Tuyen (nam mien Bac)":  "Tuyen",
+                "Xuan Vinh (nam mien Nam)":   "Vinh",
+                "Thuc Doan (nu mien Nam)":    "Doan",
+            }
 
     def __init__(self, translate_queue, device_index,
-                 voice_name="Xuân Vĩnh (Nam - Miền Nam)",
+                 voice_name="Binh",
                  speed=1.0, tts_device="cpu",
                  sample_rate=24000, custom_voice_path=None, parent=None):
         super().__init__(translate_queue, parent)
-        self.device_index = device_index
-        self.voice_name = voice_name
-        self.speed = speed
-        self.tts_device = tts_device  # "cpu" hoac "cuda"
-        self.sample_rate = sample_rate
-        self.custom_voice_path = custom_voice_path  # duong dan audio cho voice cloning
+        self.device_index       = device_index
+        self.voice_name         = voice_name
+        self.speed              = speed
+        self.tts_device         = tts_device
+        self.sample_rate        = sample_rate
+        self.custom_voice_path  = custom_voice_path
 
-        self.playback_chunks = collections.deque()
-        self.buffer_lock = threading.Lock()
+        self.playback_chunks    = collections.deque()
+        self.buffer_lock        = threading.Lock()
         self.current_play_chunk = np.zeros(0, dtype=np.float32)
-        self.play_chunk_pos = 0
-        self.stream = None
-        self._tts_engine = None
-        self._voice_data = None     # preset voice dict
-        self._custom_embedding = None  # 128-dim float32 np.ndarray cho voice cloning
+        self.play_chunk_pos     = 0
+        self.stream             = None
+        self._tts_engine        = None   # MinimalVieNeuTTS instance
+        self._voice_ref_path    = None   # WAV preset hien tai
+        self._custom_ref_path   = None   # custom voice cloning path
 
     # ------------------------------------------------------------------
     def _playback_callback(self, outdata, frames, time_info, status):
         """Sounddevice callback: feed audio chunk vao speaker O(1)."""
         if status:
-            logging.warning(f"[TurboTTS] Playback status: {status}")
+            logging.warning(f"[VieneuNew] Playback status: {status}")
         out_idx = 0
         with self.buffer_lock:
             while out_idx < frames:
@@ -806,11 +1057,12 @@ class VieneuTurboThread(TtsBaseThread):
                     else:
                         break  # underflow
                 frames_needed = frames - out_idx
-                frames_avail = len(self.current_play_chunk) - self.play_chunk_pos
+                frames_avail  = len(self.current_play_chunk) - self.play_chunk_pos
                 to_copy = min(frames_needed, frames_avail)
                 outdata[out_idx:out_idx + to_copy] = (
-                    self.current_play_chunk[self.play_chunk_pos:self.play_chunk_pos + to_copy]
-                    .reshape(-1, 1)
+                    self.current_play_chunk[
+                        self.play_chunk_pos:self.play_chunk_pos + to_copy
+                    ].reshape(-1, 1)
                 )
                 self.play_chunk_pos += to_copy
                 out_idx += to_copy
@@ -819,20 +1071,11 @@ class VieneuTurboThread(TtsBaseThread):
 
     # ------------------------------------------------------------------
     def _preprocess_text(self, text: str) -> str:
-        """Lam sach text truoc khi gui vao TTS de tranh confuse GGUF model.
-
-        Model GGUF bi confuse boi:
-        - Dau '...' o dau/cuoi cau -> sinh ra 30-40s audio cho vai tu
-        - Nhieu dau cach, newline,ky tu dac biet
-        - Text qua ngan (< 2 tu thuc su) sau khi strip
-        """
+        """Lam sach text truoc khi gui vao TTS."""
         import re
-        # Strip leading/trailing dau '...' va cac bien the
-        text = re.sub(r'^[.\s]+', '', text)   # bo '...' dau cau
-        text = re.sub(r'[.\s]+$', '', text)   # bo '...' cuoi cau
-        # Giu lai dau cham cuoi cau nhung chi 1 cai
-        text = re.sub(r'\.{2,}', '.', text)  # '...' -> '.'
-        # Collapse whitespace
+        text = re.sub(r'^[.\s]+', '', text)
+        text = re.sub(r'[.\s]+$', '', text)
+        text = re.sub(r'\.{2,}', '.', text)
         text = re.sub(r'\s+', ' ', text).strip()
         return text
 
@@ -844,575 +1087,182 @@ class VieneuTurboThread(TtsBaseThread):
             import librosa
             return librosa.effects.time_stretch(audio, rate=speed).astype(np.float32)
         except Exception as e:
-            logging.warning(f"[TurboTTS] time_stretch failed: {e}")
+            logging.warning(f"[VieneuNew] time_stretch failed: {e}")
             return audio
-
-    # ------------------------------------------------------------------
-    def _extract_speech_window(self, audio: np.ndarray, text: str = "") -> np.ndarray:
-        """Tim va trich xuat phan speech thuc su trong audio.
-
-        Giai quyet 2 van de cung luc:
-        1. Leading noise/silence: model GGUF doi khi "warm up" truoc khi noi
-           -> Ne'u chi trim duoi, leading noise van con -> nghe tieng re
-        2. Trailing stretch: model keo dai phoneme cuoi
-           -> first/last_active xac dinh dung phan speech
-
-        So sanh voi cu:
-        - Cu: Chi trim tu CUOI, co the cat mat speech neu speech bat dau muon
-        - Moi: Tim WINDOW [start, end], chi giu phan co tieng noi thuc su
-        """
-        if len(audio) < 2048:
-            return audio
-
-        # --- Buoc 1: Hard cap theo so tu ---
-        if text:
-            word_count = max(len(text.split()), 1)
-            # 0.40s/tu + 2.0s buffer (rong hon 0.28 cu de tranh cat mid-sentence)
-            max_secs = max(word_count * 0.40 + 2.0, 3.5)
-            max_samples = int(self.sample_rate * max_secs)
-            if len(audio) > max_samples:
-                orig_secs = len(audio) / self.sample_rate
-                logging.info(
-                    f"[TurboTTS] Hard cap: {orig_secs:.1f}s -> {max_secs:.1f}s "
-                    f"(words={word_count})"
-                )
-                audio = audio[:max_samples]
-
-        # --- Buoc 2: Relative threshold (5% peak) ---
-        peak = float(np.max(np.abs(audio)))
-        if peak < 0.002:
-            # Toan bo audio la silence/noise, bo qua
-            logging.warning("[TurboTTS] Audio near-silent (peak<0.002), returning short silence")
-            return np.zeros(int(self.sample_rate * 0.05), dtype=np.float32)
-        # 2% peak threshold (cu 5% cat qua nhieu speech khong am)
-        threshold = max(peak * 0.02, 0.002)
-
-        # --- Buoc 3: Tim speech window [first_active, last_active] ---
-        window = int(self.sample_rate * 0.02)  # 20ms RMS window
-        hop = window // 2
-        abs_audio = np.abs(audio)
-        n_frames = max((len(audio) - window) // hop, 1)
-
-        first_active: int | None = None
-        last_active: int | None = None
-        for i in range(n_frames):
-            frame = abs_audio[i * hop: i * hop + window]
-            if np.mean(frame) > threshold:
-                if first_active is None:
-                    first_active = i
-                last_active = i
-
-        if first_active is None or last_active is None:
-            logging.warning("[TurboTTS] No speech frame detected, returning short silence")
-            return np.zeros(int(self.sample_rate * 0.05), dtype=np.float32)
-
-        # --- Buoc 4: Trich xuat window voi padding ---
-        lead_pad = int(self.sample_rate * 0.03)   # 30ms truoc (cu 20ms)
-        tail_pad = int(self.sample_rate * 0.20)   # 200ms sau (cu 80ms, tang de tranh cat cuoi)
-        start = max(first_active * hop - lead_pad, 0)
-        end = min(last_active * hop + window + tail_pad, len(audio))
-
-        extracted = audio[start:end]
-
-        # Log chi tiet khi co cat
-        start_ms = start / self.sample_rate * 1000
-        end_ms = end / self.sample_rate * 1000
-        total_ms = len(audio) / self.sample_rate * 1000
-        if start > lead_pad + 10 or end < len(audio) - tail_pad - 10:
-            logging.info(
-                f"[TurboTTS] Speech window: {start_ms:.0f}ms-{end_ms:.0f}ms "
-                f"of {total_ms:.0f}ms (saved {total_ms - (end_ms - start_ms):.0f}ms)"
-            )
-
-        return extracted
 
     # ------------------------------------------------------------------
     def _load_engine(self):
-        """Load Vieneu Turbo engine (chi goi 1 lan khi start)."""
-        try:
-            from vieneu import Vieneu
-        except ImportError:
-            raise ImportError(
-                "Chua cai vieneu. Chay:\n"
-                "  pip install -e D:/AICode/voice/VieNeu-TTS-v2-Turbo --no-deps\n"
-                "Neu loi llama-cpp-python CUDA:\n"
-                "  pip install llama-cpp-python --force-reinstall "
-                "--extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cu128/"
-            )
-        logging.info(f"[TurboTTS] Loading VieNeu v2 Turbo engine (device={self.tts_device})...")
-        self._tts_engine = Vieneu(mode="turbo", device=self.tts_device)
+        """Load MinimalVieNeuTTS (Qwen3 + DistillNeuCodec).
 
-        # Log ONNX decoder inputs de debug
-        decoder_sess = getattr(self._tts_engine, 'decoder_sess', None)
-        if decoder_sess is not None:
-            try:
-                input_names = [i.name for i in decoder_sess.get_inputs()]
-                logging.info(f"[TurboTTS] ONNX decoder inputs: {input_names}")
-            except Exception:
-                pass
+        Truyen repo_id=None de MinimalVieNeuTTS tu goi _ensure_model_dir()
+        -> kiem tra local -> git clone HF neu thieu -> fallback hf_hub.
+        """
+        from vntts_core import MinimalVieNeuTTS
 
-        # Map ten giong: handle ca SDK cu (List[str]) lan SDK moi (List[tuple[str,str]])
-        # SDK cu: list_preset_voices() -> ["Xuan Vinh...", ...]
-        # SDK moi: list_preset_voices() -> [("Binh (nam mien Bac)", "Binh"), ...]
-        available_raw = self._tts_engine.list_preset_voices()
-        import unicodedata
-        def _norm(s):
-            return ''.join(
-                c for c in unicodedata.normalize('NFD', str(s))
-                if unicodedata.category(c) != 'Mn'
-            ).lower()
-        def _parse_voice(v):
-            if isinstance(v, (list, tuple)) and len(v) == 2:
-                return str(v[0]), str(v[1])
-            return str(v), str(v)  # SDK cu: desc == id
-        available = [_parse_voice(v) for v in available_raw]
+        device = "cuda:0" if self.tts_device == "cuda" else "cpu"
+        logging.info(f"[VieneuNew] Loading engine | device={device}")
+        # repo_id=None -> _ensure_model_dir() tu dong git clone neu chua co
+        self._tts_engine = MinimalVieNeuTTS(repo_id=None, device=device)
 
-        matched_id = None
-        for desc, vid in available:
-            if _norm(desc) == _norm(self.voice_name) or _norm(vid) == _norm(self.voice_name):
-                matched_id = vid
-                break
-        if matched_id is None:
-            matched_id = available[0][1] if available else None
-            logging.warning(
-                f"[TurboTTS] Voice '{self.voice_name}' not found. "
-                f"Falling back to '{matched_id}'. Available: {[d for d,_ in available]}"
-            )
-        self._voice_data = self._tts_engine.get_preset_voice(matched_id) if matched_id else None
+        # Lazy init PRESET_VOICES tu voices.json
+        if VieneuTurboThread.PRESET_VOICES_MAP is None:
+            VieneuTurboThread.PRESET_VOICES_MAP = VieneuTurboThread._build_preset_map()
+            VieneuTurboThread.PRESET_VOICES = list(VieneuTurboThread.PRESET_VOICES_MAP.keys())
 
-        # --- Trich xuat voice embedding tu codes (cho new ONNX) ---
-        # ONNX decoder nay co fixed input (1, 128) - dung zeros lam default.
-        # Voice cloning se override bang embedding tu encoder ONNX.
-        self._current_voice_emb = self._build_voice_emb(self._voice_data)
-        logging.info(
-            f"[TurboTTS] Voice emb shape: {self._current_voice_emb.shape}"
-            f" | dtype={self._current_voice_emb.dtype}"
-        )
+        # Set preset voice
+        self._set_preset_voice(self.voice_name)
 
-        # --- Verify GPU thuc su duoc dung cho GGUF backbone ---
-        try:
-            from llama_cpp import llama_print_system_info
-            llama_print_system_info()
-        except Exception:
-            pass
-        backbone = getattr(self._tts_engine, 'backbone', None)
-        if backbone is not None:
-            n_layers_on_gpu = getattr(backbone, 'n_gpu_layers', 'unknown')
-            logging.info(f"[TurboTTS] GGUF n_gpu_layers={n_layers_on_gpu} (device={self.tts_device})")
-            if self.tts_device == "cuda" and str(n_layers_on_gpu) == "0":
-                logging.warning(
-                    "[TurboTTS] CANH BAO: n_gpu_layers=0 du chon CUDA. "
-                    "llama-cpp-python co the chua build voi CUDA."
-                )
-        logging.info(f"[TurboTTS] Engine ready. Voice: '{matched_id}' | Device: {self.tts_device}")
-
-        # --- Patch ONNX key mismatch: SDK cu gui voice_id+evoice_embedding ---
-        # --- nhung ONNX model moi chi nhan voice_embedding (khong co voice_id) ---
-        self._patch_decoder_if_needed()
-
-        # --- Load encoder ONNX de tinh voice embedding dung ---
-        self._encoder_sess = None
-        self._load_encoder_onnx()
-
-        # --- Encode preset voice WAV neu co trong local SDK ---
-        self._update_voice_emb_from_sample(matched_id or "")
-
-        # --- Custom voice: encode sau khi encoder da san sang ---
+        # Custom voice neu co
         if self.custom_voice_path:
             self._load_custom_voice(self.custom_voice_path)
 
+        logging.info(f"[VieneuNew] Engine ready. Voice: '{self.voice_name}' | Device: {device}")
+
     # ------------------------------------------------------------------
-    @staticmethod
-    def _ensure_codec_dir(script_dir: str) -> str:
-        """Dam bao thu muc codec/ ton tai voi day du ONNX files.
-
-        Thu tu uu tien:
-        1. ./codec/ da co file -> dung luon
-        2. git clone https://huggingface.co/pnnbao-ump/VieNeu-Codec -> codec/
-        3. hf_hub_download tung file mot (fallback neu khong co git)
-        """
-        codec_dir = os.path.join(script_dir, 'codec')
-        encoder_path = os.path.join(codec_dir, 'vieneu_encoder.onnx')
-        decoder_path = os.path.join(codec_dir, 'vieneu_decoder.onnx')
-
-        if os.path.isfile(encoder_path) and os.path.isfile(decoder_path):
-            return codec_dir  # Da co du file
-
-        # Thu git clone
-        import subprocess
-        HF_REPO = "https://huggingface.co/pnnbao-ump/VieNeu-Codec"
-        if not os.path.isdir(codec_dir):
-            logging.info(f"[TurboTTS] codec/ not found. Cloning {HF_REPO} ...")
-            try:
-                result = subprocess.run(
-                    ["git", "clone", "--depth=1", HF_REPO, codec_dir],
-                    capture_output=True, text=True, timeout=300
-                )
-                if result.returncode == 0:
-                    logging.info("[TurboTTS] VieNeu-Codec cloned successfully.")
-                    return codec_dir
-                else:
-                    logging.warning(f"[TurboTTS] git clone failed: {result.stderr.strip()}")
-            except Exception as e:
-                logging.warning(f"[TurboTTS] git clone error: {e}")
-
-        # Fallback: hf_hub_download
-        try:
-            from huggingface_hub import hf_hub_download
-            os.makedirs(codec_dir, exist_ok=True)
-            for fname in ["vieneu_encoder.onnx", "vieneu_decoder.onnx", "vieneu_decoder_int8.onnx"]:
-                dest = os.path.join(codec_dir, fname)
-                if not os.path.isfile(dest):
-                    logging.info(f"[TurboTTS] Downloading {fname} from HF hub...")
-                    src = hf_hub_download(repo_id="pnnbao-ump/VieNeu-Codec", filename=fname)
-                    import shutil
-                    shutil.copy(src, dest)
-        except Exception as e:
-            logging.warning(f"[TurboTTS] HF download fallback failed: {e}")
-
-        return codec_dir
-
-    def _load_encoder_onnx(self):
-        """Load vieneu_encoder.onnx tu ./codec/ (tu dong clone neu chua co)."""
-        try:
-            import onnxruntime as ort
-            script_dir = os.path.dirname(os.path.abspath(__file__))
-            codec_dir = self._ensure_codec_dir(script_dir)
-            encoder_path = os.path.join(codec_dir, 'vieneu_encoder.onnx')
-            if not os.path.isfile(encoder_path):
-                raise FileNotFoundError(f"vieneu_encoder.onnx not found in {codec_dir}")
-            self._encoder_sess = ort.InferenceSession(
-                encoder_path, providers=["CPUExecutionProvider"]
-            )
-            logging.info(f"[TurboTTS] Encoder ONNX loaded from {encoder_path}")
-        except Exception as e:
-            logging.warning(f"[TurboTTS] Could not load encoder ONNX: {e}. Will use zeros embedding.")
-            self._encoder_sess = None
-
-    def _encode_wav_to_emb(self, wav_path: str):
-        """Encode audio file (WAV/MP3) -> 128-dim voice embedding qua encoder ONNX."""
-        if self._encoder_sess is None:
-            return None
-        try:
-            wav = None
-            # Thu librosa truoc (ho tro WAV, va MP3 neu co ffmpeg)
-            try:
-                import librosa
-                wav, _ = librosa.load(wav_path, sr=24000, mono=True)
-            except Exception as e_lib:
-                logging.debug(f"[TurboTTS] librosa.load failed ({e_lib}), trying pydub...")
-                # Fallback: pydub -> numpy
-                try:
-                    from pydub import AudioSegment
-                    import io, numpy as _np
-                    seg = AudioSegment.from_file(wav_path)
-                    seg = seg.set_frame_rate(24000).set_channels(1)
-                    samples = _np.array(seg.get_array_of_samples(), dtype=_np.float32)
-                    # pydub tra ve int16 range, can chia theo bit_width
-                    max_val = float(2 ** (seg.sample_width * 8 - 1))
-                    wav = samples / max_val
-                except Exception as e_pydub:
-                    logging.warning(f"[TurboTTS] pydub load also failed: {e_pydub}")
-                    return None
-
-            if wav is None:
-                return None
-            if wav.ndim == 1:
-                wav = wav[None, :]
-            inputs = {"waveform": wav.astype(np.float32)}
-            emb = self._encoder_sess.run(None, inputs)[0]
-            if emb.ndim == 1:
-                emb = emb[None, :]
-            logging.info(f"[TurboTTS] Encoded audio -> emb shape={emb.shape}")
-            return emb.astype(np.float32)
-        except Exception as e:
-            logging.warning(f"[TurboTTS] Encode audio failed: {e}")
-            return None
-
-    def _update_voice_emb_from_sample(self, matched_id: str):
-        """Encode preset voice WAV tu voice_samples/ folder -> embedding 128-dim."""
-        if self._encoder_sess is None:
-            return
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        # Tim trong voice_samples/ o project root truoc, roi fallback vao VieNeu-TTS-v2-Turbo/sample/
-        sample_dir = os.path.join(script_dir, 'voice_samples')
-        if not os.path.isdir(sample_dir):
-            sample_dir = os.path.join(script_dir, 'VieNeu-TTS-v2-Turbo', 'sample')
-        if not os.path.isdir(sample_dir):
-            logging.warning("[TurboTTS] sample/ dir not found, keeping zeros embedding.")
-            return
-
+    def _set_preset_voice(self, voice_name: str):
+        """Tim preset voice WAV va set lam reference cho model."""
+        import json
         import unicodedata
+
         def _norm(s):
             return ''.join(
                 c for c in unicodedata.normalize('NFD', str(s))
                 if unicodedata.category(c) != 'Mn'
             ).lower()
 
-        wav_files = [f for f in os.listdir(sample_dir) if f.lower().endswith('.wav')]
-        best_match, best_score = None, 0
-        norm_voice = _norm(matched_id)
-        for wf in wav_files:
-            norm_wf = _norm(os.path.splitext(wf)[0])
-            score = len(set(norm_voice.split()) & set(norm_wf.split()))
-            if score > best_score:
-                best_score, best_match = score, wf
-
-        if best_match and best_score > 0:
-            emb = self._encode_wav_to_emb(os.path.join(sample_dir, best_match))
-            if emb is not None and emb.shape == (1, 128):
-                self._current_voice_emb = emb
-                logging.info(
-                    f"[TurboTTS] Preset emb from '{best_match}' | shape={emb.shape}"
-                )
-        else:
+        # Tim voice_id tu map
+        pmap = VieneuTurboThread.PRESET_VOICES_MAP or {}
+        voice_id = None
+        for desc, vid in pmap.items():
+            if _norm(desc) == _norm(voice_name) or _norm(vid) == _norm(voice_name):
+                voice_id = vid
+                break
+        if voice_id is None:
+            voice_id = next(iter(pmap.values()), "Binh") if pmap else "Binh"
             logging.warning(
-                f"[TurboTTS] No sample WAV for '{matched_id}'. Available: {wav_files}"
+                f"[VieneuNew] Voice '{voice_name}' not found, fallback to '{voice_id}'"
             )
 
-    def _load_custom_voice(self, audio_path: str):
-        """Encode custom voice WAV -> 128-dim embedding."""
-        logging.info(f"[TurboTTS] Encoding custom voice: {audio_path}")
-        try:
-            # Uu tien encoder ONNX cua chung ta (chinh xac)
-            if getattr(self, '_encoder_sess', None) is not None:
-                emb = self._encode_wav_to_emb(audio_path)
-                if emb is not None and emb.shape == (1, 128):
-                    self._custom_embedding = emb
-                    logging.info(f"[TurboTTS] Custom voice via ONNX encoder | shape={emb.shape}")
-                    return
-            # Fallback: SDK encode_reference
-            embedding = self._tts_engine.encode_reference(audio_path)
-            if hasattr(embedding, 'numpy'):
-                embedding = embedding.numpy()
-            embedding = np.array(embedding, dtype=np.float32)
-            if embedding.ndim == 1:
-                embedding = embedding[None, :]
-            if embedding.shape == (1, 128):
-                self._custom_embedding = embedding
-                logging.info(f"[TurboTTS] Custom voice via SDK | shape={embedding.shape}")
-        except Exception as e:
-            logging.error(f"[TurboTTS] Failed to encode custom voice: {e}")
+        # Tim WAV preset trong voice_samples/
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        sample_dir = os.path.join(script_dir, "voice_samples")
+        if not os.path.isdir(sample_dir):
+            sample_dir = os.path.join(script_dir, "VieNeu-TTS-v2-Turbo", "sample")
 
-    # ------------------------------------------------------------------
-    @staticmethod
-    def _load_voice_emb_from_local_sdk(script_dir: str) -> 'np.ndarray | None':
-        """Doc integer codes tu local VieNeu-TTS-v2-Turbo/voices.json.
+        ref_wav = None
+        if os.path.isdir(sample_dir):
+            for f in sorted(os.listdir(sample_dir)):
+                if not f.lower().endswith(".wav"):
+                    continue
+                fname_norm = _norm(os.path.splitext(f)[0])
+                # Match neu voice_id la prefix cua ten file
+                # Vi du: "binh" match "binh (nam mien bac)"
+                if fname_norm.startswith(_norm(voice_id)) or _norm(voice_id) in fname_norm:
+                    ref_wav = os.path.join(sample_dir, f)
+                    break
 
-        Local voices.json dung format: {"presets": {"Binh": {"codes": [41733, ...]}}}
-        Online version cast codes nay thanh float32 lam voice_embedding cho ONNX.
-        Chung ta lam tuong tu de co audio chat luong tuong duong online.
-        """
-        import json
-        import numpy as _np
-        candidate_paths = [
-            os.path.join(script_dir, 'VieNeu-TTS-v2-Turbo', 'src', 'vieneu', 'assets', 'voices.json'),
-            os.path.join(script_dir, '..', 'VieNeu-TTS-v2-Turbo', 'src', 'vieneu', 'assets', 'voices.json'),
-        ]
+        # Lay ref_text tu voices.json
+        ref_text = ""
         try:
-            # Thu tim qua importlib (neu local SDK duoc cai qua pip -e)
-            import importlib.resources as _ir
-            p = _ir.files('vieneu') / 'assets' / 'voices.json'
-            candidate_paths.insert(0, str(p))
+            with open(self._VOICES_JSON_PATH, encoding="utf-8") as jf:
+                jdata = json.load(jf)
+            ref_text = jdata.get("presets", {}).get(voice_id, {}).get("text", "")
         except Exception:
             pass
 
-        for path in candidate_paths:
+        # Fallback: doc tu file .txt di kem WAV (neu voices.json khong co text)
+        if not ref_text and ref_wav:
+            txt_path = os.path.splitext(ref_wav)[0] + ".txt"
             try:
-                if not os.path.isfile(path):
-                    continue
-                with open(path, encoding='utf-8') as f:
-                    data = json.load(f)
-                presets = data.get('presets', {})
-                default_voice = data.get('default_voice', '')
-                # Chon giong mac dinh hoac giong dau tien
-                voice_data = presets.get(default_voice) or next(iter(presets.values()), None)
-                if voice_data is None:
-                    continue
-                codes = voice_data.get('codes', [])
-                if not codes:
-                    continue
-                emb = _np.array(codes, dtype=_np.float32)[None, :]  # shape (1, N)
-                logging.info(
-                    f"[TurboTTS] Loaded voice emb from local SDK: {path}"
-                    f" | voice='{default_voice}' | shape={emb.shape}"
-                )
-                return emb
-            except Exception as e:
-                logging.debug(f"[TurboTTS] Could not load local voices.json at {path}: {e}")
-        return None
-
-    # ------------------------------------------------------------------
-    @staticmethod
-    def _build_voice_emb(voice_data) -> 'np.ndarray':
-        """Tao voice_embedding dung tu voice codes cho new ONNX decoder.
-
-        New ONNX decoder nhan 'voice_embedding' = float-cast cua token codes,
-        khong phai 128-dim speaker embedding. SDK moi lam:
-            emb = np.array(codes, dtype=float32)[None, :]
-        Chung ta phai lam tuong tu, khong dung zeros().
-        """
-        import numpy as _np
-        codes = None
-        if isinstance(voice_data, dict):
-            codes = voice_data.get('codes')
-        elif hasattr(voice_data, 'codes'):
-            codes = voice_data.codes
-
-        if codes is not None:
-            try:
-                # Convert torch tensor neu can
-                if hasattr(codes, 'numpy'):
-                    codes = codes.numpy()
-                emb = _np.array(codes, dtype=_np.float32)
-                # Ensure rank == 2 bat ke codes co dang gi
-                if emb.ndim == 0:
-                    # Scalar (vd: voice_id integer) -> khong dung duoc lam embedding
-                    pass  # fall through to zeros
-                elif emb.ndim == 1:
-                    return emb[None, :]  # shape (1, N)
-                elif emb.ndim == 2:
-                    return emb  # shape (M, N)
-                else:
-                    return emb.reshape(1, -1)  # flatten roi them batch dim
+                ref_text = open(txt_path, encoding="utf-8").read().strip()
+                logging.info(f"[VieneuNew] ref_text loaded from {os.path.basename(txt_path)}")
             except Exception:
                 pass
-        # Fallback: zeros cho ONNX decoder (van cho ra am thanh)
-        return _np.zeros((1, 128), dtype=_np.float32)
 
-    # ------------------------------------------------------------------
-    def _patch_decoder_if_needed(self):
-        """Patch SDK._decode() neu ONNX model moi (chi nhan 'voice_embedding').
+        if not ref_text:
+            logging.warning(f"[VieneuNew] No ref_text for '{voice_id}' — voice may be inconsistent!")
 
-        SDK pip cu gui: {content_ids, voice_id, evoice_embedding}
-        ONNX model moi nhan: {content_ids, voice_embedding}
-        """
-        decoder_sess = getattr(self._tts_engine, 'decoder_sess', None)
-        if decoder_sess is None:
-            return
-        try:
-            input_names = [i.name for i in decoder_sess.get_inputs()]
-            logging.info(f"[TurboTTS] ONNX inputs confirmed: {input_names}")
-
-            needs_patch = (
-                "voice_embedding" in input_names
-                and "evoice_embedding" not in input_names
-                and "voice_id" not in input_names
+        self._tts_engine.set_reference_voice(ref_wav, ref_text or None)
+        self._voice_ref_path = ref_wav
+        if ref_wav:
+            logging.info(f"[VieneuNew] Preset voice set: {ref_wav} | ref_text_len={len(ref_text)}")
+        else:
+            logging.warning(
+                f"[VieneuNew] No WAV for '{voice_id}', using codec default."
             )
-            if not needs_patch:
-                logging.info("[TurboTTS] No patch needed (ONNX inputs already compatible).")
-                return
 
-            logging.warning("[TurboTTS] Patching _decode(): SDK cu -> ONNX moi (voice_embedding only)")
-
-            # Giu tham chieu vao TurboThread de lay _current_voice_emb
-            tts_ref = self
-
-            def patched_decode(self_sdk, codes_str, voice_id=-1, embedding=None):
-                import numpy as _np
-                try:
-                    from vieneu.utils import extract_speech_ids
-                except ImportError:
-                    from vieneu_utils.core_utils import extract_speech_ids
-                speech_ids = extract_speech_ids(codes_str)
-                if not speech_ids:
-                    return _np.array([], dtype=_np.float32)
-                tokens = _np.array(speech_ids, dtype=_np.int64)[None, :]
-                # Uu tien custom voice (clone) neu co, sau do moi dung preset
-                custom_emb = getattr(tts_ref, '_custom_embedding', None)
-                if (custom_emb is not None
-                        and hasattr(custom_emb, 'ndim')
-                        and custom_emb.ndim == 2):
-                    actual_emb = custom_emb
-                else:
-                    actual_emb = getattr(tts_ref, '_current_voice_emb', None)
-                # Enforce rank == 2 (ONNX bat buoc)
-                if actual_emb is None or not hasattr(actual_emb, 'ndim') or actual_emb.ndim != 2:
-                    actual_emb = _np.zeros((1, 128), dtype=_np.float32)
-                inputs = {
-                    "content_ids": tokens,
-                    "voice_embedding": actual_emb.astype(_np.float32),
-                }
-                audio = self_sdk.decoder_sess.run(None, inputs)[0]
-                if audio.ndim == 3:
-                    return audio[0, 0, :]
-                elif audio.ndim == 2:
-                    return audio[0, :]
-                return audio.flatten()
-
-            import types
-            self._tts_engine._decode = types.MethodType(patched_decode, self._tts_engine)
-            logging.info("[TurboTTS] Patch applied: _decode() now uses 'voice_embedding' only.")
-        except Exception as e:
-            logging.warning(f"[TurboTTS] Could not apply patch: {e}")
-
-        # Thêm patch infer() để bật repeat_penalty + min_p
-        self._patch_infer_params()
 
     # ------------------------------------------------------------------
-    def _patch_infer_params(self):
-        """Patch backbone.create_completion() de inject repeat_penalty + dynamic max_tokens.
-
-        Dynamic max_tokens = word_count * 40 + 150 (set truoc moi infer())
-        Ngăn model sinh audio rac (39s cho 7 tu).
-        """
+    def _load_custom_voice(self, audio_path: str):
+        """Set custom reference voice cho voice cloning."""
+        logging.info(f"[VieneuNew] Setting custom voice: {audio_path}")
         try:
-            backbone = getattr(self._tts_engine, 'backbone', None)
-            if backbone is None:
-                return
-
-            tts_ref = self  # Giu ref de doc _dynamic_max_tokens
-
-            # Patch create_completion tren instance neu co
-            orig_cc = getattr(backbone, 'create_completion', None)
-            if orig_cc is not None:
-                def patched_cc(prompt, **kwargs):
-                    kwargs.setdefault('repeat_penalty', 1.25)
-                    kwargs.setdefault('min_p', 0.05)
-                    kwargs.setdefault('top_p', 0.95)
-                    # Dynamic max_tokens dua tren do dai text
-                    dyn_max = getattr(tts_ref, '_dynamic_max_tokens', None)
-                    if dyn_max is not None:
-                        kwargs['max_tokens'] = min(kwargs.get('max_tokens', dyn_max), dyn_max)
-                    return orig_cc(prompt, **kwargs)
-                backbone.create_completion = patched_cc
-                logging.info("[TurboTTS] Backbone.create_completion patched: repeat_penalty=1.25, dynamic max_tokens")
-
-            # Cung patch __call__ de phu ca 2 truong hop
-            orig_call = backbone.__class__.__call__
-            def patched_call(self_bb, prompt, **kwargs):
-                kwargs.setdefault('repeat_penalty', 1.25)
-                kwargs.setdefault('min_p', 0.05)
-                kwargs.setdefault('top_p', 0.95)
-                dyn_max = getattr(tts_ref, '_dynamic_max_tokens', None)
-                if dyn_max is not None:
-                    kwargs['max_tokens'] = min(kwargs.get('max_tokens', dyn_max), dyn_max)
-                return orig_call(self_bb, prompt, **kwargs)
-            import types as _types
-            backbone.__call__ = _types.MethodType(patched_call, backbone)
-            logging.info("[TurboTTS] Backbone.__call__ patched: repeat_penalty=1.25, min_p=0.05, dynamic max_tokens")
+            # ref_text=None -> server tu ASR (~2-5s cham hon)
+            self._tts_engine.set_reference_voice(audio_path, None)
+            self._custom_ref_path = audio_path
+            logging.info(f"[VieneuNew] Custom voice set OK: {audio_path}")
         except Exception as e:
-            logging.warning(f"[TurboTTS] Could not patch backbone: {e}")
+            logging.error(f"[VieneuNew] Failed to set custom voice: {e}")
 
-
+    # ------------------------------------------------------------------
     def set_custom_voice(self, audio_path: str):
-        """Doi sang custom voice cloning theo file audio (co the goi khi dang chay)."""
+        """API cong khai — tts_mixin.py goi khi user chon file."""
         self.custom_voice_path = audio_path
         if self._tts_engine is not None:
             self._load_custom_voice(audio_path)
-        logging.info(f"[TurboTTS] Custom voice set: {audio_path}")
+        logging.info(f"[VieneuNew] Custom voice updated: {audio_path}")
 
     def clear_custom_voice(self):
-        """Quay lai dung preset voice."""
-        self._custom_embedding = None
+        """API cong khai — tts_mixin.py goi khi user xoa file."""
+        self._custom_ref_path  = None
         self.custom_voice_path = None
-        logging.info("[TurboTTS] Custom voice cleared, using preset.")
+        if self._tts_engine is not None:
+            self._set_preset_voice(self.voice_name)
+        logging.info("[VieneuNew] Custom voice cleared, restored preset.")
+
+    # ------------------------------------------------------------------
+    def _get_dynamic_speed(self) -> float:
+        """Tang toc do phat khi queue ton dong de ban kip pipeline.
+        Khong bao gio skip cau — chi doc nhanh hon.
+        """
+        backlog = self.translate_queue.qsize()
+        base = self.speed  # toc do user cai dat (default 1.0)
+        if backlog >= 8:
+            return min(base + 0.8, 2.0)   # 2x max
+        elif backlog >= 5:
+            return min(base + 0.5, 2.0)   # 1.5x
+        elif backlog >= 3:
+            return min(base + 0.3, 2.0)   # 1.3x
+        elif backlog >= 1:
+            return min(base + 0.15, 2.0)  # 1.15x
+        return base
+
+    def _apply_speed(self, audio: np.ndarray, speed: float) -> np.ndarray:
+        """Resampling de thay doi toc do phat ma khong mat chat luong am thanh."""
+        if abs(speed - 1.0) < 0.01:
+            return audio
+        try:
+            import scipy.signal as sig
+            orig_len = len(audio)
+            new_len = max(1, int(orig_len / speed))
+            return sig.resample(audio, new_len).astype(np.float32)
+        except ImportError:
+            # Fallback: numpy resampling don gian
+            orig_len = len(audio)
+            new_len = max(1, int(orig_len / speed))
+            indices = np.linspace(0, orig_len - 1, new_len)
+            return np.interp(indices, np.arange(orig_len), audio).astype(np.float32)
+        except Exception as e:
+            logging.warning(f"[VieneuNew] _apply_speed failed: {e}")
+            return audio
+
 
     # ------------------------------------------------------------------
     def _audio_generator(self):
-        """Worker thread: lay text -> infer -> push audio vao deque.
-        Dung infer() thay vi infer_stream() vi infer_stream co bug trong SDK.
-        Them 120ms silence truoc moi chunk de tranh tieng re khi underflow.
+        """Worker thread: lay text -> infer -> push audio.
+
+        KHONG skip cau nao — chi tang toc do phat khi queue ton dong.
+        _get_dynamic_speed() tu dong tang speed khi backlog cao.
         """
         while self._is_running:
             if self._is_paused:
@@ -1422,81 +1272,80 @@ class VieneuTurboThread(TtsBaseThread):
                 text = self.translate_queue.get(timeout=0.1)
                 if not text or not text.strip():
                     continue
-                # Lam sach text truoc khi infer (strip '...', ky tu dac biet)
+
                 text = self._preprocess_text(text)
-                if not text or len(text.split()) < 1:
-                    logging.info("[TurboTTS] Skipped empty/too-short text after preprocessing")
+                if not text:
                     continue
-                logging.info(f"[TurboTTS] Synthesizing: {text[:60]}")
+
+                # Tinh toc do doc dong (tang neu backlog cao)
+                current_speed = self._get_dynamic_speed()
+                backlog = self.translate_queue.qsize()
+                if backlog > 0:
+                    logging.info(f"[VieneuNew] Backlog={backlog} → speed={current_speed:.2f}x")
+
+                logging.info(f"[VieneuNew] Synthesizing: {text[:60]}")
                 t0 = time.time()
-                # Dung custom embedding neu co (voice cloning), neu khong dung preset
-                if self._custom_embedding is not None:
-                    ref_codes = {"codes": self._custom_embedding, "text": ""}
-                else:
-                    ref_codes = self._voice_data
-                # --- Dynamic max_tokens: gioi han tokens dua tren do dai text ---
-                # 25 tokens/tu * 24000Hz / hop_length(480) = 50 tokens/s
-                # Budget: word_count * 40 tokens + 150 buffer (toi da ~(N*0.8+3)s)
-                word_count_tt = max(len(text.split()), 1)
-                self._dynamic_max_tokens = word_count_tt * 40 + 150
-                audio = self._tts_engine.infer(
-                    text=text,
-                    ref_codes=ref_codes,
-                    temperature=0.4,
-                    top_k=50,
-                )
+                self._save_cur_text = text
+
+                audio = self._tts_engine.infer(text)
                 elapsed = time.time() - t0
-                logging.info(f"[TurboTTS] Infer done in {elapsed:.2f}s | len={len(audio) if audio is not None else 0}")
+                logging.info(f"[VieneuNew] Infer done in {elapsed:.2f}s | len={len(audio) if audio is not None else 0}")
+
                 if not self._is_running:
                     continue
                 if audio is None or len(audio) == 0:
+                    logging.warning(f"[VieneuNew] Empty audio for: {text[:40]}")
                     continue
+
                 audio = audio.astype(np.float32)
-                # --- Clamp de tranh clipping (distortion) ---
+
+                # Normalize peak
                 peak = float(np.max(np.abs(audio)))
                 if peak > 1.0:
-                    audio = audio / peak  # normalize xuong [-1, 1]
-                    logging.info(f"[TurboTTS] Audio normalized: peak={peak:.2f} -> 1.0")
-                audio = np.clip(audio, -1.0, 1.0)  # hard clamp an toan
-                # Trich xuat speech window (loai leading noise va trailing stretch)
-                audio = self._extract_speech_window(audio, text=text)
-                if self.speed != 1.0:
-                    audio = self._apply_speed(audio, self.speed)
-                # --- Fade-in/out ngan de tranh click artifacts o bien chunk ---
-                FADE_SAMPLES = min(int(self.sample_rate * 0.01), len(audio) // 10)  # 10ms or 10%
-                if FADE_SAMPLES > 0 and len(audio) > FADE_SAMPLES * 2:
-                    fade_in  = np.linspace(0.0, 1.0, FADE_SAMPLES, dtype=np.float32)
-                    fade_out = np.linspace(1.0, 0.0, FADE_SAMPLES, dtype=np.float32)
-                    audio[:FADE_SAMPLES]  *= fade_in
-                    audio[-FADE_SAMPLES:] *= fade_out
-                # --- Throttle: cho phep playback tieu thu bot truoc khi push tiep ---
-                MAX_DEQUE = 2  # Giam tu 3 xuong 2 (max ~6-10s buffer)
+                    audio = audio / peak
+                elif peak < 0.002:
+                    logging.warning("[VieneuNew] Audio near-silent, skipping.")
+                    continue
+                audio = np.clip(audio, -1.0, 1.0)
+
+                # Ap dung toc do dong: toc do user * he so backlog
+                if current_speed != 1.0:
+                    audio = self._apply_speed(audio, current_speed)
+
+                # Fade-in/out 10ms tranh click
+                FADE = min(int(self.sample_rate * 0.01), len(audio) // 10)
+                if FADE > 0 and len(audio) > FADE * 2:
+                    audio[:FADE]  *= np.linspace(0.0, 1.0, FADE, dtype=np.float32)
+                    audio[-FADE:] *= np.linspace(1.0, 0.0, FADE, dtype=np.float32)
+
+                # Throttle nhe: cho playback giai phong toi thieu 1 cho truoc khi push tiep
+                MAX_DEQUE = 3
                 while self._is_running:
                     with self.buffer_lock:
                         if len(self.playback_chunks) < MAX_DEQUE:
                             break
-                    # Deque day, doi playback tieu thu 1 chunk (~200ms)
-                    import time as _time
-                    _time.sleep(0.2)
+                    time.sleep(0.05)
 
                 with self.buffer_lock:
                     self.playback_chunks.append(audio)
-                    logging.info(
-                        f"[TurboTTS] Pushed chunk len={len(audio)} "
-                        f"| deque size={len(self.playback_chunks)}"
-                    )
+                    logging.info(f"[VieneuNew] Pushed len={len(audio)} | speed={current_speed:.2f}x | deque={len(self.playback_chunks)}")
+                self._record_chunk(audio)
+                self._flush_sentence()
+
             except queue.Empty:
                 continue
             except Exception as e:
-                logging.error(f"[TurboTTS] Generator error: {e}")
+                logging.error(f"[VieneuNew] Generator error: {e}")
+
+
 
     # ------------------------------------------------------------------
     def run(self):
         self._is_running = True
-        self._is_paused = False
-        logging.info("[TurboTTS] Thread started.")
+        self._is_paused  = False
+        logging.info("[VieneuNew] Thread started.")
 
-        # Bao dam deque sach truoc khi bat dau (tranh phat am thanh cu)
+        # Clear deque + drain stale queue truoc khi bat dau
         with self.buffer_lock:
             self.playback_chunks.clear()
             self.current_play_chunk = np.zeros(0, dtype=np.float32)
@@ -1509,12 +1358,14 @@ class VieneuTurboThread(TtsBaseThread):
             except Exception:
                 break
         if _drained:
-            logging.info(f"[TurboTTS] Pre-start: drained {_drained} stale items")
+            logging.info(f"[VieneuNew] Pre-start: drained {_drained} stale items")
 
         try:
             self._load_engine()
 
-            gen_thread = threading.Thread(target=self._audio_generator, daemon=True)
+            gen_thread = threading.Thread(
+                target=self._audio_generator, daemon=True, name="vieneu-gen"
+            )
             gen_thread.start()
 
             self.stream = sd.OutputStream(
@@ -1528,15 +1379,15 @@ class VieneuTurboThread(TtsBaseThread):
             )
             self.stream.start()
             logging.info(
-                f"[TurboTTS] Stream started: device={self.device_index} "
-                f"samplerate={self.sample_rate} blocksize=2048"
+                f"[VieneuNew] Stream started: device={self.device_index} "
+                f"samplerate={self.sample_rate}"
             )
 
             while self._is_running:
                 self.msleep(100)
 
         except Exception as e:
-            msg = f"[TurboTTS] Error: {e}"
+            msg = f"[VieneuNew] Error: {e}"
             logging.error(msg)
             self.error.emit(msg)
         finally:
@@ -1544,23 +1395,22 @@ class VieneuTurboThread(TtsBaseThread):
             if self.stream:
                 self.stream.stop()
                 self.stream.close()
-            if self._tts_engine:
+            if self._tts_engine is not None:
                 try:
-                    self._tts_engine.close()
+                    del self._tts_engine
+                    self._tts_engine = None
                 except Exception:
                     pass
-            logging.info("[TurboTTS] Thread finished.")
+            logging.info("[VieneuNew] Thread finished.")
 
     # ------------------------------------------------------------------
     def stop(self):
-        logging.info("[TurboTTS] Stopping.")
+        logging.info("[VieneuNew] Stopping.")
         self._is_running = False
-        # Clear tat ca am thanh chua phat de tranh phat lai khi restart
         with self.buffer_lock:
             self.playback_chunks.clear()
             self.current_play_chunk = np.zeros(0, dtype=np.float32)
             self.play_chunk_pos = 0
-        # Drain translate_queue: loai bo text cu chua duoc xu ly
         _drained = 0
         while not self.translate_queue.empty():
             try:
@@ -1569,14 +1419,13 @@ class VieneuTurboThread(TtsBaseThread):
             except Exception:
                 break
         if _drained:
-            logging.info(f"[TurboTTS] Drained {_drained} stale items from translate_queue")
+            logging.info(f"[VieneuNew] Drained {_drained} stale items")
 
     def pause(self):
         self._is_paused = True
 
     def resume(self):
         self._is_paused = False
-
 
 import asyncio
 import collections

@@ -416,6 +416,32 @@ class UiBuilderMixin:
         self.gemini_workers_spinbox.setValue(3)
         self.gemini_workers_spinbox.setToolTip("Số Gemini sessions song song (mặc định 3)")
 
+        # --- OpenAI-compatible TTS ---
+        self.openai_tts_checkbox = QCheckBox(tr("chk.openai_tts"))
+        self.openai_tts_base_url_input = QLineEdit()
+        self.openai_tts_base_url_input.setText("https://api.openai.com/v1")
+        self.openai_tts_base_url_input.setPlaceholderText(tr("ph.openai_tts_base_url"))
+        self.openai_tts_api_key_input = QLineEdit()
+        self.openai_tts_api_key_input.setPlaceholderText(tr("ph.openai_tts_api_key"))
+        self.openai_tts_api_key_input.setEchoMode(QLineEdit.Password)
+        self.openai_tts_model_input = QLineEdit()
+        self.openai_tts_model_input.setText("tts-1")
+        self.openai_tts_model_input.setPlaceholderText(tr("ph.openai_tts_model"))
+        self.openai_tts_voice_input = QLineEdit()
+        self.openai_tts_voice_input.setText("alloy")
+        self.openai_tts_voice_input.setPlaceholderText(tr("ph.openai_tts_voice"))
+        self.openai_tts_format_combo = QComboBox()
+        self.openai_tts_format_combo.addItems(["wav", "flac", "pcm", "mp3", "opus", "aac"])
+        self.openai_tts_timeout_spinbox = QSpinBox()
+        self.openai_tts_timeout_spinbox.setRange(5, 300)
+        self.openai_tts_timeout_spinbox.setValue(60)
+        self.openai_tts_test_btn = QPushButton(tr("btn.test_conn"))
+        self.openai_tts_test_btn.setFixedWidth(100)
+        self.openai_tts_test_btn.clicked.connect(self.test_openai_tts_connection)
+        self.openai_tts_status_label = QLabel("")
+        self.openai_tts_status_label.setStyleSheet("color: #555575; font-size: 11px;")
+        self.openai_tts_checkbox.toggled.connect(self._on_openai_tts_toggled)
+
         # --- OmniVoice TTS ---
         self.omnivoice_checkbox = QCheckBox(tr("chk.omnivoice"))
         self.omnivoice_url_input = QLineEdit()
@@ -787,6 +813,28 @@ class UiBuilderMixin:
         cf.addRow(tr("lbl.ref_text"), self.ref_text_input)
         t3.addWidget(self._grp_clone)
 
+        # OpenAI-compatible TTS
+        self._grp_openai_tts = QGroupBox(tr("grp.engine_openai_tts"))
+        self._grp_openai_tts.setStyleSheet("QGroupBox { color: #0ea5e9; border: 1px solid #38bdf8; }")
+        oai_f = QFormLayout(self._grp_openai_tts); oai_f.setSpacing(6)
+        oai_f.addRow(self.openai_tts_checkbox)
+        oai_url_row = QHBoxLayout()
+        oai_url_row.addWidget(self.openai_tts_base_url_input)
+        oai_url_row.addWidget(self.openai_tts_test_btn)
+        oai_f.addRow(tr("lbl.base_url"), oai_url_row)
+        oai_f.addRow(tr("lbl.api_key"), self.openai_tts_api_key_input)
+        oai_f.addRow(tr("lbl.model"), self.openai_tts_model_input)
+        oai_f.addRow(tr("lbl.voice"), self.openai_tts_voice_input)
+        oai_opts_row = QHBoxLayout()
+        oai_opts_row.addWidget(self.openai_tts_format_combo)
+        oai_opts_row.addWidget(QLabel(tr("lbl.timeout")))
+        oai_opts_row.addWidget(self.openai_tts_timeout_spinbox)
+        oai_opts_row.addWidget(QLabel(tr("lbl.seconds")))
+        oai_opts_row.addWidget(self.openai_tts_status_label)
+        oai_opts_row.addStretch()
+        oai_f.addRow(tr("lbl.response_format"), oai_opts_row)
+        t3.addWidget(self._grp_openai_tts)
+
         # OmniVoice SaaS Gateway
         self._grp_saas = QGroupBox(tr("grp.engine_saas"))
         self._grp_saas.setStyleSheet("QGroupBox { color: #7c3aed; border: 1px solid #a78bfa; }")
@@ -859,6 +907,7 @@ class UiBuilderMixin:
             "vieneu": (self._grp_vieneu,  None),
             "turbo":  (self._grp_turbo,   self.vieneu_turbo_checkbox),
             "omni":   (self._grp_omni,    self.omnivoice_checkbox),
+            "openai": (self._grp_openai_tts, self.openai_tts_checkbox),
             "saas":   (self._grp_saas,    self.saas_checkbox),
             "gemini": (self._grp_gemini,  self.gemini_tts_checkbox),
         }

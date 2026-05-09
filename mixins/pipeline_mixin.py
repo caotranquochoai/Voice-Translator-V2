@@ -20,6 +20,7 @@ class PipelineMixin:
         from tts_module import (
             GttsSoundDeviceThread, VieneuSoundDeviceThread, RemoteVieneuThread,
             GeminiLiveTtsThread, VieneuTurboThread, OmniVoiceTtsThread, SaasGatewayTtsThread,
+            OpenAITtsThread,
         )
 
         input_device_id  = self.input_device_combo.currentData()
@@ -133,6 +134,7 @@ class PipelineMixin:
         use_gemini_tts   = self.gemini_tts_checkbox.isChecked()
         use_vieneu_turbo = self.vieneu_turbo_checkbox.isChecked()
         use_omnivoice    = self.omnivoice_checkbox.isChecked()
+        use_openai_tts   = self.openai_tts_checkbox.isChecked()
         use_saas         = self.saas_checkbox.isChecked()
         gemini_api_key   = self.gemini_api_key_input.text().strip()
         gemini_voice     = self.gemini_voice_combo.currentText()
@@ -177,6 +179,17 @@ class PipelineMixin:
                 language       = omnivoice_lang,
                 speed          = tts_speed,
                 api_key        = omnivoice_api_key,
+            )
+        elif use_openai_tts:
+            self.tts_thread = OpenAITtsThread(
+                self.translate_queue, output_device_id,
+                base_url        = self.openai_tts_base_url_input.text().strip(),
+                api_key         = self.openai_tts_api_key_input.text().strip(),
+                model           = self.openai_tts_model_input.text().strip() or "tts-1",
+                voice           = self.openai_tts_voice_input.text().strip() or "alloy",
+                response_format = self.openai_tts_format_combo.currentText() or "wav",
+                speed           = tts_speed,
+                timeout         = int(self.openai_tts_timeout_spinbox.value()),
             )
         elif use_vieneu_turbo:
             custom_voice_path = self.turbo_clone_path_input.text().strip() or None

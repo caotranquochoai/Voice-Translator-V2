@@ -105,51 +105,15 @@ if ($torchInfo) {
 Write-Step "Cap nhat thu vien tu requirements.txt..."
 pip install -r requirements.txt --quiet
 if ($LASTEXITCODE -ne 0) {
-    Write-Warn "Khong the cai day du dependency tu requirements.txt."
-    Write-Warn "Mot so goi AI/ML dang binary lon nhu onnxruntime, torch, CUDA wheel co the bi antivirus chan hoac bao nham."
-    Write-Warn "Script se BO QUA loi cai dat dependency va tiep tuc khoi dong app."
-    Write-Warn "Neu app bao thieu module hoac mot engine khong hoat dong, hay xem README.md cac muc:"
-    Write-Warn "   - Khac phuc loi thuong gap"
-    Write-Warn "   - Bao mat API key"
-    Write-Warn "   - Cau hinh Qwen3-ASR local"
-    Write-Warn "   - Cau hinh VieNeu-TTS-v2-Turbo local"
-    Write-Warn "Goi y tu khac phuc thu cong:"
-    Write-Warn "   pip cache purge"
-    Write-Warn "   pip install --no-cache-dir --index-url https://pypi.org/simple onnxruntime==1.23.2"
-    Write-Warn "   pip install -r requirements.txt"
-    Write-Warn "Khong nen tat antivirus vinh vien; neu bi canh bao, hay kiem tra nguon PyPI/hash/VirusTotal theo README.md."
-} else {
-    Write-OK "Tat ca thu vien san sang."
+    Write-Fail "Cai dependency that bai."
+    Read-Host "`nNhan Enter de thoat"; exit 1
 }
+Write-OK "Tat ca thu vien san sang."
 
-# --- 6. Kiem tra va cai VieNeu Turbo v2 ---
-Write-Step "Kiem tra VieNeu Turbo v2..."
-$vieneuInfo = pip show vieneu 2>$null
-if ($vieneuInfo) {
-    $vieneuVersion = ($vieneuInfo | Select-String "^Version:").ToString().Split(":")[1].Trim()
-    Write-OK "vieneu $vieneuVersion da co san."
-} else {
-    Write-Step "Chua co vieneu. Dang cai dat VieNeu-TTS-v2-Turbo..."
-    pip install vieneu --quiet
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warn "Cai vieneu that bai lan 1. Thu lai voi index-url du phong (llama-cpp-python prebuilt CPU)..."
-        pip install vieneu --quiet `
-            --extra-index-url https://pnnbao97.github.io/llama-cpp-python-v0.3.16/cpu/
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warn "Khong the cai vieneu tu dong. Ban co the chay thu cong:"
-            Write-Warn "   pip install vieneu"
-            Write-Warn "VieNeu Turbo se khong hoat dong nhung app van chay binh thuong."
-        } else {
-            Write-OK "vieneu da cai xong (qua index-url du phong)."
-        }
-    } else {
-        Write-OK "vieneu da cai xong."
-        Write-Warn "Luu y: De dung GPU (CUDA) voi VieNeu Turbo, can cai them (chay trong PowerShell):"
-        Write-Warn '   $env:CMAKE_ARGS = "-DGGML_CUDA=on"; pip install llama-cpp-python --no-cache-dir'
-        Write-Warn "   pip install onnxruntime-gpu"
-        Write-Warn "   pip uninstall onnxruntime -y   # Go ban CPU neu xung dot"
-    }
-}
+# --- 6. VieNeu lazy-load policy ---
+Write-Step "Bo qua cai/tai VieNeu luc khoi dong (lazy-load)."
+Write-OK "Mac dinh app se dung gTTS; VieNeu chi duoc nap/tai khi nguoi dung chon engine VieNeu trong app."
+Write-Warn "Neu can dung VieNeu Turbo/vieneu SDK, hay cai thu cong trong venv khi can: pip install vieneu"
 
 Write-Host ""
 Write-Host "=======================================" -ForegroundColor Magenta

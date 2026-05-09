@@ -39,6 +39,14 @@ class SettingsMixin:
             "gemini_tts":            self.gemini_tts_checkbox.isChecked(),
             "gemini_api_key":        self.gemini_api_key_input.text(),
             "gemini_voice":          self.gemini_voice_combo.currentText(),
+            # OpenAI-compatible TTS
+            "openai_tts":            self.openai_tts_checkbox.isChecked(),
+            "openai_tts_base_url":   self.openai_tts_base_url_input.text(),
+            "openai_tts_api_key":    self.openai_tts_api_key_input.text(),
+            "openai_tts_model":      self.openai_tts_model_input.text(),
+            "openai_tts_voice":      self.openai_tts_voice_input.text(),
+            "openai_tts_format":     self.openai_tts_format_combo.currentText(),
+            "openai_tts_timeout":    int(self.openai_tts_timeout_spinbox.value()),
             # LLM Translation
             "translate_engine":      self.translate_engine_combo.currentText(),
             "llm_base_url":          self.llm_base_url_input.text(),
@@ -118,7 +126,7 @@ class SettingsMixin:
                 settings.get("vntts_model", "pnnbao-ump/VieNeu-TTS-0.3B"))
             if vntts_idx != -1: self.vntts_model_combo.setCurrentIndex(vntts_idx)
 
-            self.use_gtts_for_vi_checkbox.setChecked(settings.get("use_gtts_for_vi", False))
+            self.use_gtts_for_vi_checkbox.setChecked(settings.get("use_gtts_for_vi", True))
 
             source_idx = self.source_lang_combo.findText(settings.get("source_lang", ""))
             if source_idx != -1: self.source_lang_combo.setCurrentIndex(source_idx)
@@ -195,15 +203,17 @@ class SettingsMixin:
             # multiple voices from being checked/started at the same time.
             tts_flags = {
                 "saas": bool(settings.get("saas_tts", False)),
+                "openai": bool(settings.get("openai_tts", False)),
                 "omnivoice": bool(settings.get("omnivoice_tts", False)),
                 "vieneu_turbo": bool(settings.get("vieneu_turbo", False)),
                 "gemini": bool(settings.get("gemini_tts", False)),
                 "remote": bool(settings.get("remote_tts", False)),
-                "gtts": bool(settings.get("use_gtts_for_vi", False)),
+                "gtts": bool(settings.get("use_gtts_for_vi", True)),
             }
             active_tts = next((name for name, enabled in tts_flags.items() if enabled), None)
             for cb in [
                 self.saas_checkbox,
+                self.openai_tts_checkbox,
                 self.omnivoice_checkbox,
                 self.vieneu_turbo_checkbox,
                 self.gemini_tts_checkbox,
@@ -213,6 +223,8 @@ class SettingsMixin:
                 self._set_tts_checkbox_silent(cb, False)
             if active_tts == "saas":
                 self._set_tts_checkbox_silent(self.saas_checkbox, True)
+            elif active_tts == "openai":
+                self._set_tts_checkbox_silent(self.openai_tts_checkbox, True)
             elif active_tts == "omnivoice":
                 self._set_tts_checkbox_silent(self.omnivoice_checkbox, True)
             elif active_tts == "vieneu_turbo":
@@ -231,9 +243,31 @@ class SettingsMixin:
             if v_idx != -1:
                 self.gemini_voice_combo.setCurrentIndex(v_idx)
 
-            # VieNeu Turbo v2
+            # OpenAI-compatible TTS
+            self.openai_tts_base_url_input.setText(settings.get("openai_tts_base_url", "https://api.openai.com/v1"))
+            self.openai_tts_api_key_input.setText(settings.get("openai_tts_api_key", ""))
+            self.openai_tts_model_input.setText(settings.get("openai_tts_model", "tts-1"))
+            self.openai_tts_voice_input.setText(settings.get("openai_tts_voice", "alloy"))
+            fmt_idx = self.openai_tts_format_combo.findText(settings.get("openai_tts_format", "wav"))
+            if fmt_idx != -1:
+                self.openai_tts_format_combo.setCurrentIndex(fmt_idx)
+            self.openai_tts_timeout_spinbox.setValue(int(settings.get("openai_tts_timeout", 60)))
+
+            # VieNeu Turbo v2 / New
             from tts_module import VieneuTurboThread, OmniVoiceTtsThread
-            t_voice = settings.get("vieneu_turbo_voice", VieneuTurboThread.PRESET_VOICES[0])
+            # Pre-populate voice combo neu chua co item (PRESET_VOICES lazy-loaded)
+            if self.vieneu_turbo_voice_combo.count() == 0:
+                if VieneuTurboThread.PRESET_VOICES_MAP is None:
+                    VieneuTurboThread.PRESET_VOICES_MAP = VieneuTurboThread._build_preset_map()
+                    VieneuTurboThread.PRESET_VOICES = list(VieneuTurboThread.PRESET_VOICES_MAP.keys())
+                for v in VieneuTurboThread.PRESET_VOICES:
+                    self.vieneu_turbo_voice_combo.addItem(v)
+            _default_voice = (
+                VieneuTurboThread.PRESET_VOICES[0]
+                if VieneuTurboThread.PRESET_VOICES
+                else "Binh"
+            )
+            t_voice = settings.get("vieneu_turbo_voice", _default_voice)
             t_idx   = self.vieneu_turbo_voice_combo.findText(t_voice)
             if t_idx != -1:
                 self.vieneu_turbo_voice_combo.setCurrentIndex(t_idx)

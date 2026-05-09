@@ -1,26 +1,42 @@
+# Core server
 fastapi>=0.111.0
 uvicorn[standard]>=0.29.0
 python-multipart>=0.0.9
+
+# STT
 faster-whisper>=1.0.0
 soundfile>=0.12.0
-# QUAN TRONG: Cai PyTorch voi CUDA dung version cua may TRUOC KHI chay script:
+
+# PyTorch CUDA - install before running this script:
 #   CUDA 12.4+: pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu124
 #   CUDA 12.1:  pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu121
 #   CUDA 11.8:  pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu118
-# Script run_server se tu dong detect va cai dung version.
 torch>=2.0.0
-scipy>=1.11.0
 numpy>=1.24.0
+scipy>=1.11.0
 librosa>=0.11.0
 
-# VieNeu-TTS Engine dependencies (can thiet neu enable_tts=true)
+# VieNeu-TTS-v2 Engine
 transformers>=4.40.0
 accelerate>=0.28.0
 neucodec>=0.0.4
 sea-g2p>=0.6.12
-onnxruntime
-httpx
+huggingface_hub>=0.22.0      # fallback download when git clone fails
+httpx>=0.24.0
 
-# LMDeploy backend (tty_backend = "lmdeploy" trong config.json)
-# Cai sau khi da cai PyTorch+CUDA o tren:
-lmdeploy>=0.7.0
+# vieneu SDK - provides vieneu_utils: phonemize and text chunking
+# migrate_v2.sh installs it automatically. Manual install:
+#   pip install vieneu
+# vieneu
+
+# GGUF backend - optional but recommended, 3-5x faster
+# migrate_v2.sh auto-detects CUDA and installs the right wheel.
+# Manual install, Linux CUDA 12.4 x86_64:
+#   pip install https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.22-cu124/llama_cpp_python-0.3.22-py3-none-linux_x86_64.whl
+# Or build from source:
+#   CMAKE_ARGS="-DGGML_CUDA=on" pip install llama-cpp-python
+# llama-cpp-python
+
+# LMDeploy backend - legacy, optional
+# Only needed when tts_backend="lmdeploy" in config.json.
+# lmdeploy>=0.7.0

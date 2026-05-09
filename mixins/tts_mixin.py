@@ -24,6 +24,7 @@ class TtsMixin:
             self.gemini_tts_checkbox,
             self.vieneu_turbo_checkbox,
             self.remote_tts_checkbox,
+            self.openai_tts_checkbox,
             self.saas_checkbox,
         ]:
             if cb is not active_checkbox:
@@ -44,11 +45,30 @@ class TtsMixin:
         self.turbo_clone_browse_btn.setEnabled(turbo_on)
         self.turbo_clone_clear_btn.setEnabled(turbo_on)
 
+        openai_on = self.openai_tts_checkbox.isChecked()
+        for widget in [
+            self.openai_tts_base_url_input,
+            self.openai_tts_api_key_input,
+            self.openai_tts_model_input,
+            self.openai_tts_voice_input,
+            self.openai_tts_format_combo,
+            self.openai_tts_timeout_spinbox,
+            self.openai_tts_test_btn,
+        ]:
+            widget.setEnabled(openai_on)
+
     @pyqtSlot(bool)
     def _on_gtts_toggled(self, checked: bool):
-        """Exclusive: bật gTTS → tắt OmniVoice, Gemini, VieneuTurbo, Remote TTS, SaaS."""
+        """Exclusive: bật gTTS → tắt OmniVoice, Gemini, VieneuTurbo, Remote TTS, OpenAI TTS, SaaS."""
         if checked:
             self._disable_other_tts_engines(self.use_gtts_for_vi_checkbox)
+        self._refresh_tts_option_states()
+
+    @pyqtSlot(bool)
+    def _on_openai_tts_toggled(self, checked: bool):
+        """Exclusive: bật OpenAI-compatible TTS → tắt các TTS engine explicit khác."""
+        if checked:
+            self._disable_other_tts_engines(self.openai_tts_checkbox)
         self._refresh_tts_option_states()
 
     @pyqtSlot(bool)
@@ -85,6 +105,17 @@ class TtsMixin:
         if checked:
             self._disable_other_tts_engines(self.saas_checkbox)
         self._refresh_tts_option_states()
+
+    @pyqtSlot()
+    def test_openai_tts_connection(self):
+        """Test endpoint OpenAI-compatible qua GET /v1/models."""
+        from tts_module import OpenAITtsThread
+        url = self.openai_tts_base_url_input.text().strip() or OpenAITtsThread.DEFAULT_BASE_URL
+        key = self.openai_tts_api_key_input.text().strip()
+        self.openai_tts_status_label.setText("⏳ Đang test...")
+        QApplication.processEvents()
+        ok = OpenAITtsThread.health_check(url, key)
+        self.openai_tts_status_label.setText("✅ OK" if ok else "❌ Không kết nối được")
 
     # ── OmniVoice local server ───────────────────────────────────────────
 
